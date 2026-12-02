@@ -60,9 +60,10 @@ Privacy and security:
 
 ## Media
 
-Press Ctrl+Shift+I (or the images button in the project header) to open the panel on the right. It lists the image, video, audio and HTML files that Claude mentioned in the top pane, newest first; the button shows a count while the panel is closed.
+Press Ctrl+Shift+I (or the images button in the project header) to open the panel on the right. It lists the image, video, audio and HTML files that Claude mentioned in the top pane, newest first; the button shows a count while the panel is closed. Files that another CLI (for example agy) links in either pane are listed too.
 
 - Only Claude's own output counts: the text of its replies and the file paths it passes to tools. Your messages and tool output (for example a directory listing) are ignored. The app reads the current session's transcript under `~/.claude/projects` for this, whether or not conversation search is on.
+- For other CLIs, the panel picks up the `file://` links they put on the files they mention. A CLI that prints a path without a link isn't covered. A file you removed from the list stays removed even if the CLI shows its link again.
 - Absolute paths (spaces are fine), paths relative to the folder Claude is working in, `~\…`, `/c/…` and `file:///C:/…` are recognized. Network paths (`\\server\share\…`) and files on network drives are never opened.
 - Images: png, jpg, gif, webp, bmp, ico, avif and svg, up to 50 MB. Videos: mp4, m4v, webm, mov, mkv and ogv; what plays depends on the codecs the system's WebView2 supports (H.264 and VP9 do). Audio: mp3, wav, flac, ogg, oga, opus, m4a and aac. HTML: html and htm, shown with an icon and opened in your default browser when clicked (never displayed inside the app).
 - Point at a thumbnail to outline where its file name appears in the visible part of the top pane.

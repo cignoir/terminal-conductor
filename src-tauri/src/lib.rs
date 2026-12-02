@@ -28,18 +28,27 @@ struct AppState {
     /// app data folder and is opened only once the user turns search on.
     history_path: PathBuf,
     history: Mutex<Option<Arc<HistoryIndex>>>,
-    /// Images Claude mentioned, per top pane (see tc_core::images).
+    /// Media the AI mentioned, per top pane (see tc_core::images).
     images: Arc<Mutex<ImageRegistry>>,
     image_scans: ImageScans,
 }
 
-/// Queues transcript scans for the image panel onto one worker thread.
+/// Work for the image panel, done on one worker thread.
+#[derive(PartialEq)]
+enum ImageJob {
+    /// Read new lines of a top pane's Claude Code transcript.
+    Transcript { pane_id: String, session_id: String },
+    /// A `file://` link from some pane's output, for the project's panel.
+    Link { pane_id: String, uri: String },
+}
+
+/// Queues the image panel's work onto one worker thread.
 #[derive(Clone)]
-struct ImageScans(std::sync::mpsc::Sender<(String, String)>);
+struct ImageScans(std::sync::mpsc::Sender<ImageJob>);
 
 impl ImageScans {
     fn start(app: AppHandle, images: Arc<Mutex<ImageRegistry>>) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+        let (tx, rx) = std::sync::mpsc::channel::<ImageJob>();
         let _ = std::thread::Builder::new()
             .name("image-scan".into())
             .spawn(move || {
@@ -51,12 +60,27 @@ impl ImageScans {
                             batch.push(more);
                         }
                     }
-                    for (pane_id, session_id) in batch {
-                        let Some(mut job) = images.lock().begin_scan(&pane_id, &session_id) else {
-                            continue;
+                    for job in batch {
+                        let changed = match job {
+                            ImageJob::Transcript { pane_id, session_id } => {
+                                let Some(mut job) = images.lock().begin_scan(&pane_id, &session_id) else {
+                                    continue;
+                                };
+                                let found = job.run();
+                                images.lock().finish_scan(job, found).map(|items| (pane_id, items))
+                            }
+                            ImageJob::Link { pane_id, uri } => {
+                                // Linked files are absolute; no folder needed.
+                                let Some(r) = tc_core::images::extract_candidates(&uri)
+                                    .first()
+                                    .and_then(|c| tc_core::images::resolve(c, ""))
+                                else {
+                                    continue;
+                                };
+                                images.lock().add_linked(&pane_id, r).map(|items| (pane_id, items))
+                            }
                         };
-                        let found = job.run();
-                        if let Some(items) = images.lock().finish_scan(job, found) {
+                        if let Some((pane_id, items)) = changed {
                             let _ = app.emit("images-changed", ImagesChanged { pane_id, items });
                         }
                     }
@@ -68,7 +92,25 @@ impl ImageScans {
     /// Only the top pane is watched: the panel shows what the AI there wrote.
     fn request(&self, pane_id: &str, session_id: &str) {
         if pane_id.ends_with(":claude") {
-            let _ = self.0.send((pane_id.to_string(), session_id.to_string()));
+            let _ = self.0.send(ImageJob::Transcript {
+                pane_id: pane_id.to_string(),
+                session_id: session_id.to_string(),
+            });
+        }
+    }
+
+    /// A file link from any pane of a project goes to the project's panel
+    /// (which belongs to the top pane). Repeats are dropped here, before any
+    /// file system access.
+    fn link(&self, images: &Mutex<ImageRegistry>, pane_id: &str, uri: &str) {
+        let Some((project, _)) = pane_id.rsplit_once(':') else { return };
+        let target = format!("{project}:claude");
+        let lower = uri.to_ascii_lowercase();
+        if !tc_core::images::EXTENSIONS.iter().any(|e| lower.ends_with(&format!(".{e}"))) {
+            return;
+        }
+        if images.lock().first_link(&target, uri) {
+            let _ = self.0.send(ImageJob::Link { pane_id: target, uri: uri.to_string() });
         }
     }
 
@@ -83,7 +125,8 @@ impl ImageScans {
         let _ = std::thread::Builder::new().name("image-rescan".into()).spawn(move || {
             for delay in [800, 3000] {
                 std::thread::sleep(std::time::Duration::from_millis(delay));
-                if tx.send((pane.clone(), session.clone())).is_err() {
+                let job = ImageJob::Transcript { pane_id: pane.clone(), session_id: session.clone() };
+                if tx.send(job).is_err() {
                     return;
                 }
             }
@@ -98,7 +141,11 @@ struct ImagesChanged {
     items: Vec<ImageItem>,
 }
 
-struct EventBridge(AppHandle);
+struct EventBridge {
+    app: AppHandle,
+    images: Arc<Mutex<ImageRegistry>>,
+    scans: ImageScans,
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,7 +163,7 @@ struct ProgramStatusEvent {
 
 impl PaneEvents for EventBridge {
     fn on_program_status(&self, pane_id: &str, payload: &str) {
-        let _ = self.0.emit(
+        let _ = self.app.emit(
             "program-status",
             ProgramStatusEvent {
                 pane_id: pane_id.to_string(),
@@ -125,8 +172,12 @@ impl PaneEvents for EventBridge {
         );
     }
 
+    fn on_file_link(&self, pane_id: &str, uri: &str) {
+        self.scans.link(&self.images, pane_id, uri);
+    }
+
     fn on_exit(&self, pane_id: &str, exit_code: Option<u32>) {
-        let _ = self.0.emit(
+        let _ = self.app.emit(
             "pane-exit",
             PaneExit {
                 pane_id: pane_id.to_string(),
@@ -859,7 +910,11 @@ pub fn run() {
             }
             let history_path = app.path().app_local_data_dir()?.join("history.db");
             app.manage(AppState {
-                pty: PtyManager::new(Arc::new(EventBridge(handle))),
+                pty: PtyManager::new(Arc::new(EventBridge {
+                    app: handle,
+                    images: images.clone(),
+                    scans: image_scans.clone(),
+                })),
                 sessions,
                 launcher,
                 data_dir,

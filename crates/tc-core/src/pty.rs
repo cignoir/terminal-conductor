@@ -18,6 +18,9 @@ pub trait PaneEvents: Send + Sync {
     fn on_exit(&self, pane_id: &str, exit_code: Option<u32>);
     /// An OSC 7501 program-status payload from the pane's output.
     fn on_program_status(&self, _pane_id: &str, _payload: &str) {}
+    /// A `file://` URI the pane's output linked with OSC 8. Repeats of a
+    /// recent link are dropped before this is called.
+    fn on_file_link(&self, _pane_id: &str, _uri: &str) {}
 }
 
 #[derive(Debug, Clone)]
@@ -361,7 +364,10 @@ fn read_loop(
     pane_id: String,
 ) {
     let mut buf = vec![0u8; 64 * 1024];
-    let mut osc = crate::osc::OscScanner::default();
+    let mut osc = crate::osc::OscScanner::status();
+    let mut links = crate::osc::OscScanner::links();
+    // Full-screen programs redraw the same links over and over.
+    let mut recent_links: std::collections::HashSet<String> = std::collections::HashSet::new();
     // ConPTY (with PSEUDOCONSOLE_INHERIT_CURSOR) asks for the cursor position
     // once at startup and blocks the child until it gets an answer. Answer it
     // here so a pane can start before any UI is attached, and keep the query
@@ -397,6 +403,15 @@ fn read_loop(
                 }
                 for payload in osc.feed(chunk) {
                     events.on_program_status(&pane_id, &payload);
+                }
+                for payload in links.feed(chunk) {
+                    let Some(uri) = crate::osc::file_link_target(&payload) else { continue };
+                    if recent_links.len() >= 512 {
+                        recent_links.clear();
+                    }
+                    if recent_links.insert(uri.to_string()) {
+                        events.on_file_link(&pane_id, uri);
+                    }
                 }
                 let mut r = replay.lock();
                 r.push(chunk);

@@ -1,7 +1,13 @@
-//! Finds image, video, audio and HTML files that Claude Code mentions in its
-//! replies, for the image panel. HTML files are only listed (the UI opens
-//! them in the browser); they are never served to the webview. Only the assistant's own output counts: text blocks and the path
-//! arguments of its tool calls. User messages and tool results are skipped.
+//! Finds image, video, audio and HTML files that the AI in a project's panes
+//! mentions, for the image panel. HTML files are only listed (the UI opens
+//! them in the browser); they are never served to the webview.
+//!
+//! Two sources feed it:
+//! - Claude Code's transcript. Only the assistant's own output counts: text
+//!   blocks and the path arguments of its tool calls. User messages and tool
+//!   results are skipped.
+//! - `file://` hyperlinks (OSC 8) in a pane's output, which other CLIs put on
+//!   the files they mention. Claude Code doesn't emit these.
 //!
 //! Network paths are never touched: UNC paths (including `\\?\UNC\` and
 //! `file://host/`) and paths on mapped network drives are rejected before
@@ -28,6 +34,8 @@ pub const MAX_RANGE_BYTES: u64 = 4 * 1024 * 1024;
 /// Items kept per pane; the oldest drop off.
 pub const MAX_ITEMS: usize = 200;
 pub const THUMB_SIZE: u32 = 256;
+/// File links remembered per pane, so redraws don't re-add them.
+const MAX_SEEN_LINKS: usize = 4096;
 const THUMB_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
 /// Characters that end a path when scanning backwards from its extension.
@@ -506,6 +514,8 @@ struct PaneImages {
     session_id: Option<String>,
     tail: Option<TranscriptTail>,
     items: Vec<ImageItem>,
+    /// File links already taken from the pane's output (lowercased).
+    seen_links: std::collections::HashSet<String>,
 }
 
 /// Images found per pane, plus the id -> file table the image protocol serves.
@@ -521,6 +531,52 @@ pub struct ScanJob {
     pane_id: String,
     session_id: String,
     tail: TranscriptTail,
+}
+
+/// Puts found files at the front of the pane's list (newest first), adding
+/// the new ones. True if the list changed.
+fn merge(
+    pane: &mut PaneImages,
+    files: &mut HashMap<String, PathBuf>,
+    found: impl IntoIterator<Item = (u64, Resolved)>,
+) -> bool {
+    let mut changed = false;
+    for (at, r) in found {
+        let path = r.path.to_string_lossy().to_string();
+        let key = path.to_lowercase();
+        let found_at = if at > 0 { at } else { crate::store::now_ms() };
+        if let Some(i) = pane.items.iter().position(|it| it.path.to_lowercase() == key) {
+            let mut it = pane.items.remove(i);
+            changed |= i != 0 || it.modified != r.modified;
+            it.modified = r.modified;
+            it.size = r.size;
+            it.found_at = found_at.max(it.found_at);
+            it.kind = r.kind;
+            pane.items.insert(0, it);
+        } else {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            files.insert(id.clone(), r.path.clone());
+            pane.items.insert(
+                0,
+                ImageItem {
+                    id,
+                    name: r.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                    path,
+                    size: r.size,
+                    modified: r.modified,
+                    found_at,
+                    kind: r.kind,
+                },
+            );
+            changed = true;
+        }
+    }
+    while pane.items.len() > MAX_ITEMS {
+        if let Some(it) = pane.items.pop() {
+            files.remove(&it.id);
+        }
+    }
+    changed
 }
 
 impl ImageRegistry {
@@ -551,42 +607,27 @@ impl ImageRegistry {
         if pane.session_id.as_deref() == Some(session_id.as_str()) {
             pane.tail = Some(tail);
         }
-        let mut changed = false;
-        for (m, r) in found {
-            let path = r.path.to_string_lossy().to_string();
-            let key = path.to_lowercase();
-            let found_at = if m.at > 0 { m.at } else { crate::store::now_ms() };
-            if let Some(i) = pane.items.iter().position(|it| it.path.to_lowercase() == key) {
-                let mut it = pane.items.remove(i);
-                changed |= i != 0 || it.modified != r.modified;
-                it.modified = r.modified;
-                it.size = r.size;
-                it.found_at = found_at.max(it.found_at);
-                it.kind = r.kind;
-                pane.items.insert(0, it);
-            } else {
-                let id = uuid::Uuid::new_v4().simple().to_string();
-                self.files.insert(id.clone(), r.path.clone());
-                pane.items.insert(
-                    0,
-                    ImageItem {
-                        id,
-                        name: r.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-                        path,
-                        size: r.size,
-                        modified: r.modified,
-                        found_at,
-                        kind: r.kind,
-                    },
-                );
-                changed = true;
-            }
+        let found = found.into_iter().map(|(m, r)| (m.at, r));
+        let changed = merge(pane, &mut self.files, found);
+        changed.then(|| pane.items.clone())
+    }
+
+    /// Records a file link from the pane's output. True the first time this
+    /// spelling is seen for the pane; later ones (redraws, or a link to an
+    /// item the user removed) are ignored.
+    pub fn first_link(&mut self, pane_id: &str, candidate: &str) -> bool {
+        let pane = self.panes.entry(pane_id.to_string()).or_default();
+        if pane.seen_links.len() >= MAX_SEEN_LINKS {
+            pane.seen_links.clear();
         }
-        while pane.items.len() > MAX_ITEMS {
-            if let Some(it) = pane.items.pop() {
-                self.files.remove(&it.id);
-            }
-        }
+        pane.seen_links.insert(candidate.to_lowercase())
+    }
+
+    /// Adds a file the pane's output linked to. Returns the pane's items if
+    /// they changed.
+    pub fn add_linked(&mut self, pane_id: &str, r: Resolved) -> Option<Vec<ImageItem>> {
+        let pane = self.panes.entry(pane_id.to_string()).or_default();
+        let changed = merge(pane, &mut self.files, [(0, r)]);
         changed.then(|| pane.items.clone())
     }
 
@@ -993,6 +1034,35 @@ mod tests {
         std::fs::OpenOptions::new().append(true).open(&transcript).unwrap().write_all(b"\n").unwrap();
         assert_eq!(tail.read_new()[0].candidate, "partial.png");
         assert!(tail.read_new().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_files_are_added_once_and_stay_removed() {
+        let dir = std::env::temp_dir().join(format!("tc-link-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("a b")).unwrap();
+        let file = dir.join("a b").join("shot.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\n0000").unwrap();
+        // The URI form agy writes, with a space percent-encoded.
+        let uri = format!("file:///{}", file.to_string_lossy().replace('\\', "/").replace(' ', "%20"));
+        let cands = extract_candidates(&uri);
+        assert_eq!(cands.len(), 1);
+        let r = resolve(&cands[0], "").unwrap();
+        assert_eq!(r.kind, "image");
+
+        let mut reg = ImageRegistry::default();
+        assert!(reg.first_link("p:claude", &uri));
+        assert!(!reg.first_link("p:claude", &uri), "a redraw of the same link");
+        assert!(!reg.first_link("p:claude", &uri.to_uppercase()), "spelling differs only in case");
+        assert!(reg.first_link("q:claude", &uri), "other projects keep their own");
+        let items = reg.add_linked("p:claude", r.clone()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(reg.add_linked("p:claude", r).is_none(), "nothing changed");
+        let id = items[0].id.clone();
+        assert!(reg.remove("p:claude", &id).is_empty());
+        assert!(!reg.first_link("p:claude", &uri), "a removed file doesn't come back");
+        reg.clear("p:claude");
+        assert!(!reg.first_link("p:claude", &uri), "nor after clearing the list");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
