@@ -19,6 +19,10 @@ use std::collections::HashMap;
 pub const LEASE_MS: u64 = 60_000;
 /// Typing in a pane keeps it for the user this long.
 pub const USER_HOLD_MS: u64 = 30_000;
+/// Text typed but not sent keeps the pane for the user this long after the
+/// last key. The prompt's real content can't be seen (Backspace, a digit
+/// that answered a menu), so the hold can't wait for Enter forever.
+pub const UNSENT_HOLD_MS: u64 = 120_000;
 /// Longest text one input request may carry.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 
@@ -59,8 +63,10 @@ impl PaneLock {
         if self.remote_valid(now) {
             LockState::Remote
         } else if self.reclaimed
-            || self.unsent
-            || self.last_user_input > 0 && now.saturating_sub(self.last_user_input) < USER_HOLD_MS
+            || self.last_user_input > 0 && {
+                let idle = now.saturating_sub(self.last_user_input);
+                idle < USER_HOLD_MS || self.unsent && idle < UNSENT_HOLD_MS
+            }
         {
             LockState::User
         } else {
@@ -208,6 +214,11 @@ impl LockTable {
             return Err(LockError::Held);
         }
         p.last_user_input = now;
+        // Esc, Ctrl+C and Ctrl+U leave the prompt empty (or dismiss it).
+        if data == "\x1b" || data.contains('\x03') || data.contains('\x15') {
+            p.unsent = false;
+            return Ok(());
+        }
         // Keys (escape sequences) aren't text. Enter sends what was typed.
         if !data.starts_with('\x1b') {
             let after_enter = match data.rfind('\r') {
@@ -509,12 +520,23 @@ mod tests {
         let mut t = LockTable::default();
         t.user_input("p", "!", 0).unwrap();
         t.user_input("p", "\x7f", 1).unwrap();
-        let later = 10 * USER_HOLD_MS;
+        let later = 3 * USER_HOLD_MS;
         assert_eq!(
             t.acquire("p", later),
             Err(LockError::UserHolds),
             "typed but never sent"
         );
+        assert_eq!(
+            t.state("p", 1 + UNSENT_HOLD_MS),
+            LockState::Free,
+            "not forever"
+        );
+        for clear in ["\x1b", "\x03", "\x15"] {
+            let mut t = LockTable::default();
+            t.user_input("p", "abc", 0).unwrap();
+            t.user_input("p", clear, 1).unwrap();
+            assert_eq!(t.state("p", 1 + USER_HOLD_MS), LockState::Free, "{clear:?}");
+        }
         t.user_input("p", "ls\r", later).unwrap();
         assert!(
             t.acquire("p", later + USER_HOLD_MS).is_ok(),

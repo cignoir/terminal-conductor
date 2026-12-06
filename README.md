@@ -84,20 +84,20 @@ What the client can and can't do:
 
 - Every request needs `Authorization: Bearer <token>` and must come from a Tailscale address (100.64.0.0/10 or fd7a:115c:a1e0::/48), or from one of the machines listed in Settings. Requests with an `Origin` header (from a web page) are refused.
 - A pane can be operated only while Claude Code or agy runs in it. When the AI exits, the client's hold ends, so it never types into the plain shell.
-- Before typing, the client takes the pane's lock (`POST /sessions/{id}/lock`) and gets a lease for 60 seconds, renewed by heartbeat or input. While the client holds a pane, it has an amber border and your keys don't reach it; press **Take back** to get it at once. After that the client can't take it again until you press **Hand over**. Having typed in the last 30 seconds, or leaving unsent text in the prompt, also keeps the client out.
+- Before typing, the client takes the pane's lock (`POST /sessions/{id}/lock`) and gets a lease for 60 seconds, renewed by heartbeat or input. While the client holds a pane, it has an amber border and your keys don't reach it; press **Take back** to get it at once. After that the client can't take it again until you press **Hand over**. Having typed in the last 30 seconds also keeps the client out, and so does text left unsent in the prompt, for up to 2 minutes after your last key (Esc, Ctrl+C or Ctrl+U ends that at once).
 - Text is accepted only while the AI waits for a prompt; while it works, only Esc. While it asks for permission, nothing, unless you allow answering permission prompts in Settings. Lines starting with `/` or `!`, a leading `#`, and control characters are refused; keys are limited to Esc, Enter, Tab and the arrows.
 
 | Request | Does |
 |---|---|
-| `GET /sessions` | Panes, their AI, status, last reply and lock |
+| `GET /sessions` | Panes and their locks; for allowed panes also the AI, its status and last reply |
 | `POST /sessions/{id}/lock` | Take the lock; returns `lease` and `expiresAt` |
 | `POST /sessions/{id}/lock/heartbeat` | Renew (`{"lease": …}`) |
 | `DELETE /sessions/{id}/lock` | Release (`{"lease": …}` or `?lease=`) |
 | `POST /sessions/{id}/input` | `{"lease", "text", "enter"}` or `{"lease", "keys": ["esc", "enter", "tab", "up", …]}` |
-| `GET /sessions/{id}/screen` | The visible screen as text |
-| `GET /sessions/{id}/output?since=n` | Raw output from byte `n` (base64, with `start`, `end`, `truncated`) |
+| `GET /sessions/{id}/screen` | The visible screen as text (allowed panes, while an AI runs) |
+| `GET /sessions/{id}/output?since=n` | Raw output from byte `n` (base64, with `start`, `end`, `truncated`; allowed panes, while an AI runs). It may include what the pane showed before the AI started |
 
-Every request, refused ones included, is written to `remote-log.jsonl` next to the settings. **Stop everything** in the Remote tab ends all holds and stops listening.
+Every lock, release and input, and every refused request (wrong token included), is written to `remote-log.jsonl` next to the settings. **Stop everything** in the Remote tab ends all holds and stops listening.
 
 ## Keyboard
 

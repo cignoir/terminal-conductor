@@ -657,6 +657,15 @@ impl Remote {
                 }
             }
         };
+        if status >= 400 {
+            // Every refusal, unauthenticated ones included. The query may
+            // carry a lease, so only the path is written.
+            let path = req.url().split('?').next().unwrap_or("");
+            let pane = path.trim_matches('/').split('/').nth(1).unwrap_or("");
+            let code = body.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            let detail = format!("{code} {} {path}", req.method().as_str());
+            self.log(&peer_s, pane, "refused", &detail);
+        }
         let data = serde_json::to_vec(&body).unwrap_or_default();
         let resp = tiny_http::Response::from_data(data)
             .with_status_code(status)
@@ -742,8 +751,8 @@ impl Remote {
             }
             ("POST", ["sessions", pane, "input"]) => self.input(app, peer, pane, &lease, &body),
             ("GET", ["sessions", pane, "screen"]) => {
-                if !self.allowed(pane) {
-                    return (403, json!({"error": "pane_not_allowed"}));
+                if let Err(e) = self.may_read(app, pane) {
+                    return e;
                 }
                 match self.screen(app, pane) {
                     Some(text) => (200, json!({"paneId": pane, "text": text})),
@@ -751,8 +760,8 @@ impl Remote {
                 }
             }
             ("GET", ["sessions", pane, "output"]) => {
-                if !self.allowed(pane) {
-                    return (403, json!({"error": "pane_not_allowed"}));
+                if let Err(e) = self.may_read(app, pane) {
+                    return e;
                 }
                 let since: u64 = query_param(query, "since").parse().unwrap_or(0);
                 let Some(state) = app.try_state::<AppState>() else {
@@ -768,6 +777,18 @@ impl Remote {
             }
             _ => (404, json!({"error": "not_found"})),
         }
+    }
+
+    /// Screen and output: only an allowed pane, and only while an AI CLI
+    /// runs in it (not a plain shell).
+    fn may_read(&self, app: &AppHandle, pane: &str) -> Result<(), (u16, Value)> {
+        if !self.allowed(pane) {
+            return Err((403, json!({"error": "pane_not_allowed"})));
+        }
+        if self.ai_in_pane(app, pane).is_none() {
+            return Err((409, json!({"error": "ai_not_running"})));
+        }
+        Ok(())
     }
 
     fn allowed(&self, pane: &str) -> bool {
@@ -804,12 +825,18 @@ impl Remote {
             .map(|pane| {
                 let (project, role) = pane.rsplit_once(':').unwrap_or((pane.as_str(), ""));
                 let st = self.status.lock().get(&pane).cloned().unwrap_or_default();
-                let ai = self.ai_in_pane(app, &pane);
+                let ok = allowed.contains(&pane);
+                // Panes the user didn't allow show only that they exist.
+                let ai = if ok {
+                    self.ai_in_pane(app, &pane)
+                } else {
+                    None
+                };
                 json!({
                     "paneId": pane,
                     "project": names.get(project).cloned().unwrap_or_default(),
                     "role": if role == "claude" { "top" } else { "bottom" },
-                    "allowed": allowed.contains(&pane),
+                    "allowed": ok,
                     "ai": ai,
                     "status": if ai.is_some() { st.status.clone() } else { None },
                     "lastMessage": if ai.is_some() { st.last_message.clone() } else { None },
@@ -867,6 +894,19 @@ impl Remote {
         lease: &str,
         body: &Value,
     ) -> (u16, Value) {
+        match self.try_input(app, peer, pane, lease, body) {
+            Ok(r) | Err(r) => r,
+        }
+    }
+
+    fn try_input(
+        &self,
+        app: &AppHandle,
+        peer: &str,
+        pane: &str,
+        lease: &str,
+        body: &Value,
+    ) -> Result<(u16, Value), (u16, Value)> {
         let _one = self.input_gate.lock();
         let text = body.get("text").and_then(|v| v.as_str());
         let enter = body.get("enter").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -877,36 +917,25 @@ impl Remote {
             .unwrap_or_default();
         let bad = |e: InputError| (400, json!({"error": e.code()}));
         if text.is_none() && keys.is_empty() {
-            return bad(InputError::Empty);
+            return Err(bad(InputError::Empty));
         }
         if let Some(t) = text {
             if t.is_empty() && !enter {
-                return bad(InputError::Empty);
+                return Err(bad(InputError::Empty));
             }
-            if let Err(e) = check_text(t) {
-                self.log(peer, pane, "refused", e.code());
-                return bad(e);
-            }
+            check_text(t).map_err(bad)?;
         }
         let mut key_data: Vec<&'static [u8]> = Vec::new();
         for k in &keys {
             match key_bytes(k) {
                 Ok(b) => key_data.push(b),
-                Err(e) => return bad(e),
+                Err(e) => return Err(bad(e)),
             }
         }
         let esc_only = text.is_none() && !enter && key_data.iter().all(|k| *k == b"\x1b");
-        if let Err(e) = self.may_write(app, pane, lease, esc_only) {
-            self.log(
-                peer,
-                pane,
-                "refused",
-                e.1.get("error").and_then(|v| v.as_str()).unwrap_or(""),
-            );
-            return e;
-        }
+        self.may_write(app, pane, lease, esc_only)?;
         let Some(state) = app.try_state::<AppState>() else {
-            return (503, json!({"error": "not_ready"}));
+            return Err((503, json!({"error": "not_ready"})));
         };
         let write = |b: &[u8]| {
             state
@@ -914,27 +943,21 @@ impl Remote {
                 .write(pane, b)
                 .map_err(|e| (500, json!({"error": e})))
         };
-        let result = (|| {
-            if let Some(t) = text.filter(|t| !t.is_empty()) {
-                write(&text_bytes(t))?;
+        if let Some(t) = text.filter(|t| !t.is_empty()) {
+            write(&text_bytes(t))?;
+        }
+        if enter {
+            std::thread::sleep(ENTER_DELAY);
+            // The user may have taken the pane back, or the AI may have
+            // changed state, during the pause.
+            self.may_write(app, pane, lease, false)?;
+            write(b"\r")?;
+        }
+        for k in &key_data {
+            write(k)?;
+            if *k == b"\x1b" {
+                self.interrupted(pane);
             }
-            if enter {
-                std::thread::sleep(ENTER_DELAY);
-                // The user may have taken the pane back, or the AI may have
-                // changed state, during the pause.
-                self.may_write(app, pane, lease, false)?;
-                write(b"\r")?;
-            }
-            for k in &key_data {
-                write(k)?;
-                if *k == b"\x1b" {
-                    self.interrupted(pane);
-                }
-            }
-            Ok::<(), (u16, Value)>(())
-        })();
-        if let Err(e) = result {
-            return e;
         }
         let renewed = self.locks.lock().renew(pane, lease, now_ms()).ok();
         let detail = match text {
@@ -942,7 +965,7 @@ impl Remote {
             None => format!("keys: {}", keys.join(",")),
         };
         self.record(app, peer, pane, "input", &detail);
-        (200, json!({"ok": true, "expiresAt": renewed}))
+        Ok((200, json!({"ok": true, "expiresAt": renewed})))
     }
 }
 

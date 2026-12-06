@@ -94,7 +94,7 @@ export function RemotePanel() {
                         {t("remote.reclaim")}
                       </button>
                     )}
-                    {!holding && lock?.reclaimed && allowed && (
+                    {!holding && (lock?.reclaimed || lock?.state === "user") && allowed && (
                       <button className="btn btn--small" onClick={() => void remoteApi.handOver(id)}>
                         {t("remote.handOver", { name })}
                       </button>
