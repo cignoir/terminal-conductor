@@ -210,6 +210,17 @@ impl LockTable {
     /// the pane (the input must then be dropped).
     pub fn user_input(&mut self, pane_id: &str, data: &str, now: u64) -> Result<(), LockError> {
         let p = self.panes.entry(pane_id.to_string()).or_default();
+        // Programs that track the mouse (Claude Code does) get a report for
+        // every move over the pane. Mouse input is not typing: it never
+        // keeps the pane for the user, and only clicks wait for the remote
+        // client to let go (moving and scrolling change no input).
+        if let Some(mouse) = mouse_report(data) {
+            return if mouse == Mouse::Click && p.remote_valid(now) {
+                Err(LockError::Held)
+            } else {
+                Ok(())
+            };
+        }
         if p.remote_valid(now) {
             return Err(LockError::Held);
         }
@@ -355,6 +366,54 @@ pub fn key_bytes(name: &str) -> Result<&'static [u8], InputError> {
         "left" => b"\x1b[D",
         _ => return Err(InputError::UnknownKey),
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mouse {
+    /// Movement without a button held, or the wheel.
+    MoveOrWheel,
+    /// A button pressed, released or dragged.
+    Click,
+}
+
+/// Classifies data made only of mouse reports (SGR `ESC [ < b ; x ; y M|m`
+/// or X10 `ESC [ M bxy`). None for anything else.
+pub fn mouse_report(s: &str) -> Option<Mouse> {
+    let mut rest = s;
+    let mut kind = None;
+    while !rest.is_empty() {
+        let (b, len) = if let Some(r) = rest.strip_prefix("\x1b[<") {
+            let end = r.find(['M', 'm'])?;
+            let mut f = r[..end].split(';');
+            let b: u32 = f.next()?.parse().ok()?;
+            let x_ok = f.next()?.parse::<u32>().is_ok();
+            let y_ok = f.next()?.parse::<u32>().is_ok();
+            if !x_ok || !y_ok || f.next().is_some() {
+                return None;
+            }
+            (b, 3 + end + 1)
+        } else {
+            let r = rest.strip_prefix("\x1b[M")?;
+            let c: Vec<char> = r.chars().take(3).collect();
+            if c.len() < 3 {
+                return None;
+            }
+            let len = 3 + c.iter().map(|c| c.len_utf8()).sum::<usize>();
+            ((c[0] as u32).checked_sub(32)?, len)
+        };
+        let wheel = b & 64 != 0;
+        let motion_no_button = b & 32 != 0 && b & 3 == 3;
+        let this = if wheel || motion_no_button {
+            Mouse::MoveOrWheel
+        } else {
+            Mouse::Click
+        };
+        if kind != Some(Mouse::Click) {
+            kind = Some(this);
+        }
+        rest = &rest[len..];
+    }
+    kind
 }
 
 /// True for data a terminal sends by itself in answer to a query (cursor
@@ -513,6 +572,38 @@ mod tests {
             Err(LockError::UserHolds)
         );
         assert!(t.acquire("p", 1_000 + USER_HOLD_MS).is_ok());
+    }
+
+    #[test]
+    fn mouse_reports() {
+        assert_eq!(mouse_report("\x1b[<35;13;7M"), Some(Mouse::MoveOrWheel));
+        assert_eq!(mouse_report("\x1b[<65;28;10M"), Some(Mouse::MoveOrWheel));
+        assert_eq!(mouse_report("\x1b[<0;42;14M"), Some(Mouse::Click));
+        assert_eq!(mouse_report("\x1b[<0;42;14m"), Some(Mouse::Click));
+        assert_eq!(mouse_report("\x1b[<32;5;5M"), Some(Mouse::Click), "drag");
+        assert_eq!(mouse_report("\x1b[<35;1;1M\x1b[<0;1;1M"), Some(Mouse::Click));
+        assert_eq!(mouse_report("\x1b[M#!!"), Some(Mouse::Click));
+        assert_eq!(mouse_report("\x1b[MC!!"), Some(Mouse::MoveOrWheel));
+        assert_eq!(mouse_report("\x1b[<35;1;1Mx"), None);
+        assert_eq!(mouse_report("\x1b[A"), None);
+        assert_eq!(mouse_report("a"), None);
+    }
+
+    #[test]
+    fn the_mouse_never_keeps_the_pane_for_the_user() {
+        let mut t = LockTable::default();
+        t.user_input("p", "\x1b[<35;13;7M", 0).unwrap();
+        t.user_input("p", "\x1b[<0;42;14M", 1).unwrap();
+        assert_eq!(t.state("p", 2), LockState::Free);
+        let (_lease, _) = t.acquire("p", 2).unwrap();
+        assert!(t.user_input("p", "\x1b[<35;13;7M", 3).is_ok(), "moving");
+        assert!(t.user_input("p", "\x1b[<65;13;7M", 3).is_ok(), "wheel");
+        assert_eq!(
+            t.user_input("p", "\x1b[<0;13;7M", 3),
+            Err(LockError::Held),
+            "click"
+        );
+        assert_eq!(t.state("p", 4), LockState::Remote);
     }
 
     #[test]

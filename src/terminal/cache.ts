@@ -9,7 +9,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { type ITheme, Terminal } from "@xterm/xterm";
 import { api } from "../api";
 import { t } from "../i18n";
-import { clientLabel, isTerminalReply, remoteApi, remoteHolds } from "../remote";
+import { clientLabel, isTerminalReply, mouseKind, remoteApi, remoteHolds } from "../remote";
 import { useStore } from "../store";
 import type { Settings } from "../types";
 
@@ -146,7 +146,8 @@ class TermEntry {
    * too.
    */
   private userWrite(data: string): boolean {
-    if (remoteHolds(this.paneId)) {
+    // Moving the mouse or scrolling passes even then (see mouseKind).
+    if (remoteHolds(this.paneId) && mouseKind(data) !== "move") {
       this.warnLocked();
       return false;
     }

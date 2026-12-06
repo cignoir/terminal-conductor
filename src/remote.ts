@@ -118,6 +118,27 @@ export function isTerminalReply(s: string): boolean {
   }
 }
 
+/**
+ * "move" for mouse movement without a button or the wheel, "click" for other
+ * mouse reports, null if the data isn't only mouse reports. Kept in step with
+ * tc_core::remote::mouse_report.
+ */
+export function mouseKind(s: string): "move" | "click" | null {
+  const re = /\x1b\[<(\d+);\d+;\d+[Mm]|\x1b\[M([\s\S])[\s\S]{2}/y;
+  let kind: "move" | "click" | null = null;
+  let i = 0;
+  while (i < s.length) {
+    re.lastIndex = i;
+    const m = re.exec(s);
+    if (!m) return null;
+    const b = m[1] !== undefined ? Number(m[1]) : m[2].charCodeAt(0) - 32;
+    const move = (b & 64) !== 0 || ((b & 32) !== 0 && (b & 3) === 3);
+    if (kind !== "click") kind = move ? "move" : "click";
+    i = re.lastIndex;
+  }
+  return kind;
+}
+
 const LISTEN_ERRORS = ["tailscale_missing", "tailscale_down", "bind_failed"] as const;
 
 /** One line on whether the listener runs, and if not, why. */
