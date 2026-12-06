@@ -345,6 +345,10 @@ export function focusTerminal(paneId: string) {
   entries.get(paneId)?.term.focus();
 }
 
+export function blurTerminal(paneId: string) {
+  entries.get(paneId)?.term.blur();
+}
+
 /**
  * Makes the program in a pane draw its whole screen again by changing the
  * PTY width by one column and back. Full-screen programs repaint on every

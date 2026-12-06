@@ -52,11 +52,20 @@ struct PaneLock {
     last_user_input: u64,
     /// The user typed text after their last Enter.
     unsent: bool,
+    /// The user handed the pane to the remote client: their input is held
+    /// back (as while the client holds it) until they take it back, even
+    /// between the client's leases.
+    handed: bool,
 }
 
 impl PaneLock {
     fn remote_valid(&self, now: u64) -> bool {
         self.remote.as_ref().is_some_and(|(_, exp)| *exp > now)
+    }
+
+    /// The user's input is held back.
+    fn blocks_user(&self, now: u64) -> bool {
+        self.handed || self.remote_valid(now)
     }
 
     fn state(&self, now: u64) -> LockState {
@@ -85,6 +94,9 @@ pub struct LockInfo {
     pub expires_at: Option<u64>,
     /// The user took the pane back and hasn't handed it over.
     pub reclaimed: bool,
+    /// Handed to the remote client; the user's input is held back until
+    /// they take the pane back.
+    pub handed: bool,
 }
 
 #[derive(Default)]
@@ -128,6 +140,7 @@ impl LockTable {
                 .filter(|_| state == LockState::Remote)
                 .and_then(|p| p.remote.as_ref().map(|(_, e)| *e)),
             reclaimed: p.is_some_and(|p| p.reclaimed),
+            handed: p.is_some_and(|p| p.handed),
         }
     }
 
@@ -137,7 +150,7 @@ impl LockTable {
             .panes
             .keys()
             .map(|k| self.info(k, now))
-            .filter(|i| i.state != LockState::Free || i.reclaimed)
+            .filter(|i| i.state != LockState::Free || i.reclaimed || i.handed)
             .collect();
         v.sort_by(|a, b| a.pane_id.cmp(&b.pane_id));
         v
@@ -194,16 +207,18 @@ impl LockTable {
         let had = p.remote_valid(now);
         p.remote = None;
         p.reclaimed = true;
+        p.handed = false;
         had
     }
 
-    /// The user lets a remote client take the pane again.
+    /// The user hands the pane to the remote client: it may take the pane,
+    /// and the user's input is held back until they take it back.
     pub fn hand_over(&mut self, pane_id: &str) {
-        if let Some(p) = self.panes.get_mut(pane_id) {
-            p.reclaimed = false;
-            p.last_user_input = 0;
-            p.unsent = false;
-        }
+        let p = self.panes.entry(pane_id.to_string()).or_default();
+        p.reclaimed = false;
+        p.last_user_input = 0;
+        p.unsent = false;
+        p.handed = true;
     }
 
     /// Records keyboard input from the user. Err while a remote client holds
@@ -215,13 +230,13 @@ impl LockTable {
         // keeps the pane for the user, and only clicks wait for the remote
         // client to let go (moving and scrolling change no input).
         if let Some(mouse) = mouse_report(data) {
-            return if mouse == Mouse::Click && p.remote_valid(now) {
+            return if mouse == Mouse::Click && p.blocks_user(now) {
                 Err(LockError::Held)
             } else {
                 Ok(())
             };
         }
-        if p.remote_valid(now) {
+        if p.blocks_user(now) {
             return Err(LockError::Held);
         }
         p.last_user_input = now;
@@ -251,13 +266,20 @@ impl LockTable {
         self.state(pane_id, now) == LockState::Remote
     }
 
+    /// True while the user's input to the pane is held back: the remote
+    /// client holds it, or the user handed it over.
+    pub fn blocks_user(&self, pane_id: &str, now: u64) -> bool {
+        self.panes.get(pane_id).is_some_and(|p| p.blocks_user(now))
+    }
+
     /// Ends a remote lease (the AI exited, the pane closed, permission was
     /// withdrawn). True if one was active.
     pub fn revoke(&mut self, pane_id: &str, now: u64) -> bool {
         match self.panes.get_mut(pane_id) {
             Some(p) => {
-                let had = p.remote_valid(now);
+                let had = p.remote_valid(now) || p.handed;
                 p.remote = None;
+                p.handed = false;
                 had
             }
             None => false,
@@ -268,10 +290,11 @@ impl LockTable {
     pub fn revoke_all(&mut self, now: u64) -> Vec<String> {
         let mut out = Vec::new();
         for (k, p) in self.panes.iter_mut() {
-            if p.remote_valid(now) {
+            if p.remote_valid(now) || p.handed {
                 out.push(k.clone());
             }
             p.remote = None;
+            p.handed = false;
         }
         out
     }
@@ -581,7 +604,10 @@ mod tests {
         assert_eq!(mouse_report("\x1b[<0;42;14M"), Some(Mouse::Click));
         assert_eq!(mouse_report("\x1b[<0;42;14m"), Some(Mouse::Click));
         assert_eq!(mouse_report("\x1b[<32;5;5M"), Some(Mouse::Click), "drag");
-        assert_eq!(mouse_report("\x1b[<35;1;1M\x1b[<0;1;1M"), Some(Mouse::Click));
+        assert_eq!(
+            mouse_report("\x1b[<35;1;1M\x1b[<0;1;1M"),
+            Some(Mouse::Click)
+        );
         assert_eq!(mouse_report("\x1b[M#!!"), Some(Mouse::Click));
         assert_eq!(mouse_report("\x1b[MC!!"), Some(Mouse::MoveOrWheel));
         assert_eq!(mouse_report("\x1b[<35;1;1Mx"), None);
@@ -637,6 +663,35 @@ mod tests {
         t.user_input("p", "half a line", 0).unwrap();
         t.hand_over("p");
         assert!(t.acquire("p", 1).is_ok(), "handing over clears it");
+    }
+
+    #[test]
+    fn handing_over_holds_the_user_back_until_they_take_it_back() {
+        let mut t = LockTable::default();
+        t.user_input("p", "abc", 0).unwrap();
+        t.hand_over("p");
+        assert_eq!(t.state("p", 1), LockState::Free, "the client may take it");
+        assert!(t.blocks_user("p", 1));
+        assert_eq!(t.user_input("p", "x", 1), Err(LockError::Held), "typing");
+        assert_eq!(
+            t.user_input("p", "\x1b[<0;1;1M", 1),
+            Err(LockError::Held),
+            "click"
+        );
+        assert!(t.user_input("p", "\x1b[<35;1;1M", 1).is_ok(), "moving");
+        let (lease, _) = t.acquire("p", 2).unwrap();
+        t.release("p", &lease, 3).unwrap();
+        assert!(t.blocks_user("p", 4), "still handed between leases");
+        assert!(
+            t.acquire("p", 5).is_ok(),
+            "and the client may take it again"
+        );
+        t.reclaim("p", 6);
+        assert!(!t.blocks_user("p", 7));
+        assert!(t.user_input("p", "x", 7).is_ok());
+        t.hand_over("p");
+        assert!(t.revoke("p", 8), "revoking ends the hand-over too");
+        assert!(!t.blocks_user("p", 8));
     }
 
     #[test]

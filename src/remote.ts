@@ -13,6 +13,8 @@ export type LockInfo = {
   expiresAt: number | null;
   /** The user took the pane back and hasn't handed it over. */
   reclaimed: boolean;
+  /** Handed to the client; the user's input waits until they take over. */
+  handed: boolean;
 };
 
 export type LastAction = { at: number; paneId: string; action: string; detail: string };
@@ -68,10 +70,13 @@ export function lockOf(view: RemoteView | null, paneId: string): LockInfo | unde
   return view?.locks.find((l) => l.paneId === paneId);
 }
 
-/** True while a remote client holds the pane (the user's typing is held back). */
+/**
+ * True while the user's input is held back: the remote client holds the
+ * pane, or the user handed it over.
+ */
 export function remoteHolds(paneId: string): boolean {
   const l = lockOf(useStore.getState().remote, paneId);
-  return l?.state === "remote" && (l.expiresAt ?? 0) > Date.now();
+  return !!l?.handed || (l?.state === "remote" && (l.expiresAt ?? 0) > Date.now());
 }
 
 /** The name shown for the remote client. */

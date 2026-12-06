@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { paneCwd, useStore } from "../store";
-import { getTerminal } from "../terminal/cache";
+import { blurTerminal, getTerminal } from "../terminal/cache";
 import { useT } from "../i18n";
 import { Hand, History, MessageSquarePlus, Play, RotateCcw, Send, X } from "lucide-react";
 import { clientLabel, lockOf, remoteApi } from "../remote";
@@ -74,8 +74,13 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
   const lock = lockOf(remote, id);
   const remoteName = clientLabel(remote, t("remote.defaultName"));
   const remoteHolding = lock?.state === "remote";
+  // The user's input is held back: shown as an overlay over the pane.
+  const blocked = remoteHolding || !!lock?.handed;
   const handBack =
-    !remoteHolding && !!lock?.reclaimed && !!remote?.enabled && remote.allowedPanes.includes(id);
+    !blocked && !!lock?.reclaimed && !!remote?.enabled && remote.allowedPanes.includes(id);
+  useEffect(() => {
+    if (blocked) blurTerminal(id);
+  }, [blocked, id]);
 
   const start = async (fresh = false) => {
     const entry = getTerminal(id, useStore.getState().settings);
@@ -166,13 +171,21 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
     !!offer && (!!offer.sessionId || offer.canContinue) && !claudeRunning && alive !== false;
 
   return (
-    <div className={`pane ${focused ? "pane--focused" : ""} ${remoteHolding ? "pane--remote" : ""}`}>
-      {remoteHolding && (
-        <div className="pane__bar pane__bar--remote" role="status">
-          <span>{t("remote.holding", { name: remoteName })}</span>
-          <button className="btn btn--small btn--primary" onClick={() => void remoteApi.reclaim(id)}>
-            <Hand size={14} /> {t("remote.reclaim")}
-          </button>
+    <div className={`pane ${focused ? "pane--focused" : ""} ${blocked ? "pane--remote" : ""}`}>
+      {blocked && (
+        <div
+          className="pane__overlay"
+          role="status"
+          onMouseDown={(e) => e.preventDefault()}
+          onWheel={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div className="pane__overlay-card">
+            <span>{t(remoteHolding ? "remote.holding" : "remote.handed", { name: remoteName })}</span>
+            <button className="btn btn--small btn--primary" onClick={() => void remoteApi.reclaim(id)}>
+              <Hand size={14} /> {t("remote.reclaim")}
+            </button>
+          </div>
         </div>
       )}
       {handBack && (

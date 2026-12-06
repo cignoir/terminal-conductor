@@ -357,9 +357,9 @@ impl Remote {
         Ok(())
     }
 
-    /// Err while the remote client holds the pane (for launch and resume).
+    /// Err while the user's input is held back (for launch and resume).
     pub fn check_user_write(&self, pane_id: &str) -> Result<(), String> {
-        if self.locks.lock().remote_holds(pane_id, now_ms()) {
+        if self.locks.lock().blocks_user(pane_id, now_ms()) {
             Err("remote_locked".into())
         } else {
             Ok(())
@@ -530,7 +530,7 @@ impl Remote {
                         .lock()
                         .infos(now)
                         .into_iter()
-                        .filter(|i| i.state == LockState::Remote)
+                        .filter(|i| i.state == LockState::Remote || i.handed)
                         .map(|i| i.pane_id)
                         .collect();
                     let mut changed = !expired.is_empty();
@@ -620,15 +620,15 @@ impl Remote {
     /// Text and most keys only while the AI waits for a prompt; Esc also
     /// while it works; nothing while it asks for permission unless the
     /// user allowed answering. An unknown state refuses everything.
-    fn status_allows(&self, pane_id: &str, ai: &str, esc_only: bool) -> Result<(), &'static str> {
+    fn status_allows(&self, pane_id: &str, ai: &str) -> Result<(), &'static str> {
         let st = self.status.lock().get(pane_id).cloned().unwrap_or_default();
         if st.agent.as_deref() != Some(ai) {
             return Err("status_unknown");
         }
         match st.status.as_deref() {
-            Some("idle" | "done" | "error") => Ok(()),
-            Some("working") if esc_only => Ok(()),
-            Some("working") => Err("busy"),
+            // While the AI works, Claude Code and agy queue what is typed
+            // and send it next; Esc interrupts.
+            Some("idle" | "done" | "error" | "working") => Ok(()),
             Some("needs_permission") if self.config.lock().allow_permission_answers => Ok(()),
             Some("needs_permission") => Err("waiting_for_user_permission"),
             _ => Err("status_unknown"),
@@ -946,6 +946,7 @@ impl Remote {
                     "status": if ai.is_some() { st.status.clone() } else { None },
                     "lastMessage": if ai.is_some() { st.last_message.clone() } else { None },
                     "lock": self.locks.lock().state(&pane, now),
+                    "handedOver": self.locks.lock().info(&pane, now).handed,
                 })
             })
             .collect();
@@ -970,13 +971,7 @@ impl Remote {
     }
 
     /// Checks everything that must hold right before bytes go to the pane.
-    fn may_write(
-        &self,
-        app: &AppHandle,
-        pane: &str,
-        lease: &str,
-        esc_only: bool,
-    ) -> Result<(), (u16, Value)> {
+    fn may_write(&self, app: &AppHandle, pane: &str, lease: &str) -> Result<(), (u16, Value)> {
         if !self.allowed(pane) {
             return Err((403, json!({"error": "pane_not_allowed"})));
         }
@@ -987,7 +982,7 @@ impl Remote {
             self.locks.lock().revoke(pane, now_ms());
             return Err((409, json!({"error": "ai_not_running"})));
         };
-        self.status_allows(pane, ai, esc_only)
+        self.status_allows(pane, ai)
             .map_err(|e| (409, json!({"error": e})))
     }
 
@@ -1037,8 +1032,7 @@ impl Remote {
                 Err(e) => return Err(bad(e)),
             }
         }
-        let esc_only = text.is_none() && !enter && key_data.iter().all(|k| *k == b"\x1b");
-        self.may_write(app, pane, lease, esc_only)?;
+        self.may_write(app, pane, lease)?;
         let Some(state) = app.try_state::<AppState>() else {
             return Err((503, json!({"error": "not_ready"})));
         };
@@ -1055,7 +1049,7 @@ impl Remote {
             std::thread::sleep(ENTER_DELAY);
             // The user may have taken the pane back, or the AI may have
             // changed state, during the pause.
-            self.may_write(app, pane, lease, false)?;
+            self.may_write(app, pane, lease)?;
             write(b"\r")?;
         }
         for k in &key_data {
