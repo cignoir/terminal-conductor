@@ -95,6 +95,8 @@ What the client can and can't do:
 | `DELETE /sessions/{id}/lock` | Release (`{"lease": …}` or `?lease=`) |
 | `POST /sessions/{id}/input` | `{"lease", "text", "enter"}` or `{"lease", "keys": ["esc", "enter", "tab", "up", …]}` |
 | `GET /sessions/{id}/screen` | The visible screen as text (allowed panes, while an AI runs) |
+| `GET /sessions/{id}/media` | The project's media panel: `id`, `kind` (image, video, audio, html), `name`, `path`, `size`, `modified`, `foundAt` (allowed panes, while an AI runs) |
+| `GET /sessions/{id}/media/{mediaId}` | An image from that list, as is; `?size=thumb` for a thumbnail. Other kinds are refused (415) |
 | `GET /sessions/{id}/output?since=n` | Raw output from byte `n` (base64, with `start`, `end`, `truncated`; allowed panes, while an AI runs). It may include what the pane showed before the AI started |
 
 Every lock, release and input, and every refused request (wrong token included), is written to `remote-log.jsonl` next to the settings. **Stop everything** in the Remote tab ends all holds and stops listening.

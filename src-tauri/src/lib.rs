@@ -4,7 +4,7 @@ mod updater;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -727,23 +727,13 @@ fn serve_image(app: &AppHandle, uri_path: &str, range: Option<&str>) -> tauri::h
         }
         return res.body(v.data).unwrap_or_default();
     }
-    let Some((data, mime, modified)) = tc_core::images::read_image(&path) else {
-        return not_found();
-    };
-    let (body, mime) = match kind {
-        "full" => (data, mime),
-        "thumb" => {
-            let cached = state.images.lock().cached_thumb(id, modified);
-            match cached {
-                Some(hit) => hit,
-                None => {
-                    let (t, m) = tc_core::images::thumbnail(data, mime);
-                    state.images.lock().store_thumb(id, modified, t.clone(), m);
-                    (t, m)
-                }
-            }
-        }
+    let thumb = match kind {
+        "full" => false,
+        "thumb" => true,
         _ => return not_found(),
+    };
+    let Some((body, mime)) = image_bytes(&state, id, &path, thumb) else {
+        return not_found();
     };
     Response::builder()
         .header(header::CONTENT_TYPE, mime)
@@ -751,6 +741,20 @@ fn serve_image(app: &AppHandle, uri_path: &str, range: Option<&str>) -> tauri::h
         .header(header::CACHE_CONTROL, "no-cache")
         .body(body)
         .unwrap_or_default()
+}
+
+/// A listed image, whole or as a (cached) thumbnail. None for other media.
+fn image_bytes(state: &AppState, id: &str, path: &Path, thumb: bool) -> Option<(Vec<u8>, &'static str)> {
+    let (data, mime, modified) = tc_core::images::read_image(path)?;
+    if !thumb {
+        return Some((data, mime));
+    }
+    let cached = state.images.lock().cached_thumb(id, modified);
+    Some(cached.unwrap_or_else(|| {
+        let (t, m) = tc_core::images::thumbnail(data, mime);
+        state.images.lock().store_thumb(id, modified, t.clone(), m);
+        (t, m)
+    }))
 }
 
 #[tauri::command]

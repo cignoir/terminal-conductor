@@ -95,6 +95,8 @@ Tailscale の同じネットワークにある別のプログラム（別の PC 
 | `DELETE /sessions/{id}/lock` | 解放（`{"lease": …}` か `?lease=`） |
 | `POST /sessions/{id}/input` | `{"lease", "text", "enter"}` か `{"lease", "keys": ["esc", "enter", "tab", "up", …]}` |
 | `GET /sessions/{id}/screen` | 見えている画面のテキスト（許可したペインで AI が動いている間） |
+| `GET /sessions/{id}/media` | そのプロジェクトのメディアパネルの一覧。`id`・`kind`（image・video・audio・html）・`name`・`path`・`size`・`modified`・`foundAt`（許可したペインで AI が動いている間） |
+| `GET /sessions/{id}/media/{mediaId}` | 一覧の画像をそのまま返す。`?size=thumb` で縮小版。画像以外は断る（415） |
 | `GET /sessions/{id}/output?since=n` | `n` バイト目からの生の出力（base64。`start`・`end`・`truncated` 付き。許可したペインで AI が動いている間）。AI を起動する前にペインに出ていた分も含むことがある |
 
 ロックの取得・解放、入力、断った要求（トークン違いを含む）を、設定と同じフォルダの `remote-log.jsonl` に記録します。「リモート」タブの **すべて止める** で、すべてのロックを外して待ち受けを止めます。

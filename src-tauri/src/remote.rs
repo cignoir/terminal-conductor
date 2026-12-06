@@ -640,6 +640,7 @@ impl Remote {
     fn handle(self: &Arc<Self>, app: &AppHandle, mut req: tiny_http::Request) {
         let peer = req.remote_addr().map(|a| a.ip());
         let peer_s = peer.map(|p| p.to_string()).unwrap_or_default();
+        let mut image: Option<(Vec<u8>, &'static str)> = None;
         let (status, body) = match self.check_request(&req, peer) {
             Err(e) => e,
             Ok(()) => {
@@ -653,7 +654,22 @@ impl Remote {
                 } else {
                     let method = req.method().as_str().to_string();
                     let url = req.url().to_string();
-                    self.route(app, &peer_s, &method, &url, &buf)
+                    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+                    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+                    match (method.as_str(), parts.as_slice()) {
+                        // The only answer that isn't JSON.
+                        ("GET", ["sessions", pane, "media", id]) => {
+                            let thumb = query_param(query, "size") == "thumb";
+                            match self.media_file(app, pane, id, thumb) {
+                                Ok(img) => {
+                                    image = Some(img);
+                                    (200, Value::Null)
+                                }
+                                Err(e) => e,
+                            }
+                        }
+                        _ => self.route(app, &peer_s, &method, &url, &buf),
+                    }
                 }
             }
         };
@@ -666,10 +682,19 @@ impl Remote {
             let detail = format!("{code} {} {path}", req.method().as_str());
             self.log(&peer_s, pane, "refused", &detail);
         }
-        let data = serde_json::to_vec(&body).unwrap_or_default();
+        let (data, mime) = match image {
+            Some((data, mime)) => (data, mime),
+            None => (
+                serde_json::to_vec(&body).unwrap_or_default(),
+                "application/json",
+            ),
+        };
         let resp = tiny_http::Response::from_data(data)
             .with_status_code(status)
-            .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())
+            .with_header(tiny_http::Header::from_bytes("Content-Type", mime).unwrap())
+            .with_header(
+                tiny_http::Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
+            )
             .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap());
         let _ = req.respond(resp);
     }
@@ -759,6 +784,7 @@ impl Remote {
                     None => (503, json!({"error": "screen_unavailable"})),
                 }
             }
+            ("GET", ["sessions", pane, "media"]) => self.media_list(app, pane),
             ("GET", ["sessions", pane, "output"]) => {
                 if let Err(e) = self.may_read(app, pane) {
                     return e;
@@ -777,6 +803,85 @@ impl Remote {
             }
             _ => (404, json!({"error": "not_found"})),
         }
+    }
+
+    /// The media panel of the pane's project. Files linked in either pane
+    /// are listed under the top pane, like in the panel.
+    fn media_key(pane: &str) -> String {
+        let project = pane.rsplit_once(':').map(|(p, _)| p).unwrap_or(pane);
+        format!("{project}:claude")
+    }
+
+    fn media_list(&self, app: &AppHandle, pane: &str) -> (u16, Value) {
+        if let Err(e) = self.may_read(app, pane) {
+            return e;
+        }
+        let Some(state) = app.try_state::<AppState>() else {
+            return (503, json!({"error": "not_ready"}));
+        };
+        let key = Self::media_key(pane);
+        let items = {
+            let images = state.images.lock();
+            // After a restart the list is rebuilt from the saved session,
+            // as when the panel opens; the client can ask again.
+            if !images.has_session(&key)
+                && let Some(id) = state
+                    .sessions
+                    .lock()
+                    .map
+                    .get(&key)
+                    .and_then(|e| e.session_id.clone())
+            {
+                state.image_scans.request(&key, &id);
+            }
+            images.items(&key)
+        };
+        let list: Vec<Value> = items
+            .iter()
+            .map(|i| {
+                json!({
+                    "id": i.id,
+                    "kind": i.kind,
+                    "name": i.name,
+                    "path": i.path,
+                    "size": i.size,
+                    "modified": i.modified,
+                    "foundAt": i.found_at,
+                })
+            })
+            .collect();
+        (200, json!({"paneId": pane, "items": list}))
+    }
+
+    /// An image from the pane's media list, whole or as a thumbnail. Only
+    /// ids in that list resolve, and only images are served.
+    fn media_file(
+        &self,
+        app: &AppHandle,
+        pane: &str,
+        id: &str,
+        thumb: bool,
+    ) -> Result<(Vec<u8>, &'static str), (u16, Value)> {
+        self.may_read(app, pane)?;
+        let Some(state) = app.try_state::<AppState>() else {
+            return Err((503, json!({"error": "not_ready"})));
+        };
+        let item = state
+            .images
+            .lock()
+            .items(&Self::media_key(pane))
+            .into_iter()
+            .find(|i| i.id == id)
+            .ok_or((404, json!({"error": "unknown_media"})))?;
+        if item.kind != "image" {
+            return Err((415, json!({"error": "not_an_image"})));
+        }
+        let path = state
+            .images
+            .lock()
+            .file(&item.id)
+            .ok_or((404, json!({"error": "unknown_media"})))?;
+        crate::image_bytes(&state, id, &path, thumb).ok_or((404, json!({"error": "unreadable"})))
     }
 
     /// Screen and output: only an allowed pane, and only while an AI CLI
