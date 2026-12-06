@@ -11,6 +11,7 @@ import { confirmDialog } from "../confirm";
 import { openContextMenu } from "./ContextMenu";
 import { highlightInTerminal } from "../terminal/cache";
 import { IconButton } from "./IconButton";
+import { RemotePanel } from "./RemotePanel";
 
 export const PANEL_MIN = 200;
 export const PANEL_MAX = 720;
@@ -63,6 +64,7 @@ export function ImagePanel({ project }: { project: Project }) {
   const toggleImages = useStore((s) => s.toggleImages);
   const updateProject = useStore((s) => s.updateProject);
   const tab = project.sideTab ?? "media";
+  const remoteHeld = useStore((s) => !!s.remote?.locks.some((l) => l.state === "remote"));
   const [drag, setDrag] = useState<number | null>(null);
   const dragging = drag !== null;
 
@@ -115,7 +117,7 @@ export function ImagePanel({ project }: { project: Project }) {
   );
 
   return (
-    <aside className="imgpanel" style={{ width }} aria-label={t(tab === "media" ? "images.title" : "notes.title")}>
+    <aside className="imgpanel" style={{ width }} aria-label={t(tab === "media" ? "images.title" : tab === "notes" ? "notes.title" : "remote.title")}>
       <div
         className="imgpanel__handle"
         title={t("images.resize")}
@@ -133,6 +135,7 @@ export function ImagePanel({ project }: { project: Project }) {
             items.length > 0 && <span className="muted"> {items.length}</span>,
           )}
           {tabButton("notes", t("notes.title"), hasNote && <span className="imgpanel__dot" aria-hidden />)}
+          {tabButton("remote", t("remote.title"), remoteHeld && <span className="imgpanel__dot" aria-hidden />)}
         </div>
         {tab === "media" && (
           <IconButton
@@ -150,7 +153,9 @@ export function ImagePanel({ project }: { project: Project }) {
           onClick={() => toggleImages(project.id, false)}
         />
       </header>
-      {tab === "notes" ? (
+      {tab === "remote" ? (
+        <RemotePanel />
+      ) : tab === "notes" ? (
         <NotesEditor projectId={project.id} />
       ) : items.length === 0 ? (
         <p className="imgpanel__empty muted">{t("images.empty")}</p>

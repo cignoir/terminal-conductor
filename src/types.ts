@@ -132,4 +132,4 @@ export type ImageItem = {
 export const paneId = (projectId: string, role: PaneRole) =>
   `${projectId}:${role}`;
 
-export type SideTab = "media" | "notes";
+export type SideTab = "media" | "notes" | "remote";

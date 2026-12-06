@@ -3,6 +3,7 @@ import { api } from "./api";
 import { currentLang, t } from "./i18n";
 import { type ProgramStatus, statusFromProgram } from "./terminal/osc7501";
 import type { MenuState } from "./components/ContextMenu";
+import type { RemoteView } from "./remote";
 import {
   type ClaudeStatus,
   type GitInfo,
@@ -83,6 +84,8 @@ type State = {
   lightbox: { paneId: string; id: string } | null;
   /** The "quit or minimize to the tray?" prompt is open. */
   closePrompt: boolean;
+  /** Remote control state from the backend (see remote.ts). */
+  remote: RemoteView | null;
 };
 
 type Actions = {
@@ -237,6 +240,7 @@ export const useStore = create<Store>((set, get) => ({
   notes: {},
   lightbox: null,
   closePrompt: false,
+  remote: null,
 
   set: (patch) => set(patch),
 

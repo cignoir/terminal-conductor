@@ -7,6 +7,7 @@ pub mod images;
 pub mod launch;
 pub mod osc;
 pub mod project;
+pub mod remote;
 pub mod pty;
 pub mod status;
 pub mod store;

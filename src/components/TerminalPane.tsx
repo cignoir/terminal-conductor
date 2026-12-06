@@ -3,7 +3,8 @@ import { api } from "../api";
 import { paneCwd, useStore } from "../store";
 import { getTerminal } from "../terminal/cache";
 import { useT } from "../i18n";
-import { History, MessageSquarePlus, Play, RotateCcw, X } from "lucide-react";
+import { Hand, History, MessageSquarePlus, Play, RotateCcw, Send, X } from "lucide-react";
+import { clientLabel, lockOf, remoteApi } from "../remote";
 import { IconButton } from "./IconButton";
 import {
   type LaunchMode,
@@ -69,6 +70,12 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
   // Hide the Resume offer once Claude reports in (e.g. typed by hand).
   const claudeRunning = useStore((s) => s.status[id] !== undefined && s.status[id] !== "exited");
   const shell = project.shell ?? settings.defaultShell;
+  const remote = useStore((s) => s.remote);
+  const lock = lockOf(remote, id);
+  const remoteName = clientLabel(remote, t("remote.defaultName"));
+  const remoteHolding = lock?.state === "remote";
+  const handBack =
+    !remoteHolding && !!lock?.reclaimed && !!remote?.enabled && remote.allowedPanes.includes(id);
 
   const start = async (fresh = false) => {
     const entry = getTerminal(id, useStore.getState().settings);
@@ -159,7 +166,23 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
     !!offer && (!!offer.sessionId || offer.canContinue) && !claudeRunning && alive !== false;
 
   return (
-    <div className={`pane ${focused ? "pane--focused" : ""}`}>
+    <div className={`pane ${focused ? "pane--focused" : ""} ${remoteHolding ? "pane--remote" : ""}`}>
+      {remoteHolding && (
+        <div className="pane__bar pane__bar--remote" role="status">
+          <span>{t("remote.holding", { name: remoteName })}</span>
+          <button className="btn btn--small btn--primary" onClick={() => void remoteApi.reclaim(id)}>
+            <Hand size={14} /> {t("remote.reclaim")}
+          </button>
+        </div>
+      )}
+      {handBack && (
+        <div className="pane__bar">
+          <span>{t("remote.reclaimed", { name: remoteName })}</span>
+          <button className="btn btn--small" onClick={() => void remoteApi.handOver(id)}>
+            <Send size={14} /> {t("remote.handOver", { name: remoteName })}
+          </button>
+        </div>
+      )}
       <div className="pane__host" ref={hostRef} />
       {showOffer && (
         <div className="pane__bar pane__bar--offer">

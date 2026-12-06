@@ -22,7 +22,8 @@ import { paneCwd, setNotifier, useStore } from "./store";
 import { startUpdater } from "./updater";
 import { parseOsc7501 } from "./terminal/osc7501";
 import { resolveLang, t as translateNow, useT } from "./i18n";
-import { focusTerminal, redrawTerminal } from "./terminal/cache";
+import { focusTerminal, redrawTerminal, screenTextOf } from "./terminal/cache";
+import { refreshRemote, remoteApi } from "./remote";
 import { type ImageItem, type StatusUpdate, paneId } from "./types";
 
 async function setupNotifications() {
@@ -117,6 +118,18 @@ export default function App() {
         useStore.getState().setImages(e.payload.paneId, e.payload.items),
       ),
     );
+    unsubs.push(listen("remote-changed", () => void refreshRemote()));
+    unsubs.push(
+      listen<{ id: number; paneId: string }>("remote-screen-request", (e) =>
+        void remoteApi.screenReply(e.payload.id, screenTextOf(e.payload.paneId)),
+      ),
+    );
+    void refreshRemote();
+    // Leases run out on their own; refresh so the pane banners go away.
+    const remoteTimer = window.setInterval(() => {
+      if (useStore.getState().remote?.locks.length) void refreshRemote();
+    }, 5000);
+    unsubs.push(Promise.resolve(() => window.clearInterval(remoteTimer)));
     unsubs.push(
       listen("close-requested", () => {
         const s = useStore.getState();

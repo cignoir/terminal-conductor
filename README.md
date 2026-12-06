@@ -16,6 +16,7 @@ A Windows terminal app for people who run [Claude Code](https://code.claude.com/
 - **Find where a conversation happened**: Ctrl+Shift+F searches your past conversations with Claude Code, Codex CLI and Antigravity CLI (`agy`) by words, file names, errors or folder, then opens that folder and resumes the conversation. Off until you turn it on; see [Conversation search](#conversation-search).
 - **See the media Claude mentions**: when Claude's reply in the top pane names an image, video, audio or HTML file (a screenshot it took, a chart it drew, a sound it rendered, a report page), it appears in a panel on the right. Click it to zoom, to play a video or audio, or to open an HTML file in the browser. The panel is closed until you open it (Ctrl+Shift+I); see [Media](#media).
 - **Notes per project**: the same panel has a Notes tab (Ctrl+Shift+M) for jotting down what's going on and what's next in each project. Notes are saved as you type, in `notes.json` next to the other settings.
+- **Remote control over Tailscale** (off by default): another program on your tailnet can type into the AI in the panes you allow, read its screen and wait for its reply, while you can take a pane back at any time; see [Remote control](#remote-control).
 - **English and Japanese UI**: follows the Windows display language by default; switch in Settings.
 - **Automatic updates** from GitHub Releases. Download from Settings; the update is installed the next time you quit the app (or restart and update right away).
 - **Close button asks first**: the window's × asks whether to quit or minimize to the notification area, where every pane keeps running; click the tray icon to bring the window back. Settings can make it always minimize or always quit.
@@ -70,6 +71,34 @@ Press Ctrl+Shift+I (or the images button in the project header) to open the pane
 - Click a thumbnail to view it. Scroll to zoom, drag to pan, double-click or press 0 / 1 to switch between fit and 100%, ← / → for the previous and next. Click the image or the background (without dragging), the × button at the top right, or press Esc to close. Right-click for open in the default app, show in Explorer, copy path, copy image and remove from the list.
 - The files are read where they are and never copied. The list is kept in memory; after a restart it is rebuilt from the pane's last session when you open the panel.
 
+## Remote control
+
+Another program on your Tailscale network (for example an assistant running on another PC) can type into the AI in a pane, read its screen and wait for its reply. It is off until you turn it on in Settings, and only reaches panes you allow.
+
+1. Install Tailscale on this PC and sign in.
+2. In Settings → Remote control, press **Make a token** and copy it to the client. It is shown once; only a hash is kept.
+3. Turn on **Accept remote control over Tailscale**. The app listens on this PC's Tailscale address only (`tailscale ip -4`), port 47821 by default. If Windows asks whether to allow the app through the firewall, allow it for private networks.
+4. In the Remote tab of the side panel, check the panes the client may operate.
+
+What the client can and can't do:
+
+- Every request needs `Authorization: Bearer <token>` and must come from a Tailscale address (100.64.0.0/10 or fd7a:115c:a1e0::/48), or from one of the machines listed in Settings. Requests with an `Origin` header (from a web page) are refused.
+- A pane can be operated only while Claude Code or agy runs in it. When the AI exits, the client's hold ends, so it never types into the plain shell.
+- Before typing, the client takes the pane's lock (`POST /sessions/{id}/lock`) and gets a lease for 60 seconds, renewed by heartbeat or input. While the client holds a pane, it has an amber border and your keys don't reach it; press **Take back** to get it at once. After that the client can't take it again until you press **Hand over**. Having typed in the last 30 seconds, or leaving unsent text in the prompt, also keeps the client out.
+- Text is accepted only while the AI waits for a prompt; while it works, only Esc. While it asks for permission, nothing, unless you allow answering permission prompts in Settings. Lines starting with `/` or `!`, a leading `#`, and control characters are refused; keys are limited to Esc, Enter, Tab and the arrows.
+
+| Request | Does |
+|---|---|
+| `GET /sessions` | Panes, their AI, status, last reply and lock |
+| `POST /sessions/{id}/lock` | Take the lock; returns `lease` and `expiresAt` |
+| `POST /sessions/{id}/lock/heartbeat` | Renew (`{"lease": …}`) |
+| `DELETE /sessions/{id}/lock` | Release (`{"lease": …}` or `?lease=`) |
+| `POST /sessions/{id}/input` | `{"lease", "text", "enter"}` or `{"lease", "keys": ["esc", "enter", "tab", "up", …]}` |
+| `GET /sessions/{id}/screen` | The visible screen as text |
+| `GET /sessions/{id}/output?since=n` | Raw output from byte `n` (base64, with `start`, `end`, `truncated`) |
+
+Every request, refused ones included, is written to `remote-log.jsonl` next to the settings. **Stop everything** in the Remote tab ends all holds and stops listening.
+
 ## Keyboard
 
 | Keys | Action |
@@ -100,6 +129,8 @@ Stored in `%APPDATA%\io.github.cignoir.terminal-conductor\`:
 | `workspace.json` | Open projects and their order |
 | `settings.json` | Settings |
 | `sessions.json` | Each pane's Claude session id and last reply |
+| `remote.json` | Remote control settings (the token is kept as a hash) |
+| `remote-log.jsonl` | Every remote control request |
 | `tc-hooks.json` | Hook settings passed with `claude --settings` (rewritten at every start) |
 | `shell/` | Shell init files that define the `claude` alias (rewritten at every start) |
 

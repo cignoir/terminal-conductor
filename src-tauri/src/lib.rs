@@ -1,3 +1,4 @@
+mod remote;
 mod updater;
 
 use parking_lot::Mutex;
@@ -31,6 +32,7 @@ struct AppState {
     /// Media the AI mentioned, per top pane (see tc_core::images).
     images: Arc<Mutex<ImageRegistry>>,
     image_scans: ImageScans,
+    remote: Arc<remote::Remote>,
 }
 
 /// Work for the image panel, done on one worker thread.
@@ -145,6 +147,7 @@ struct EventBridge {
     app: AppHandle,
     images: Arc<Mutex<ImageRegistry>>,
     scans: ImageScans,
+    remote: Arc<remote::Remote>,
 }
 
 #[derive(Clone, Serialize)]
@@ -163,6 +166,7 @@ struct ProgramStatusEvent {
 
 impl PaneEvents for EventBridge {
     fn on_program_status(&self, pane_id: &str, payload: &str) {
+        self.remote.on_program_status(pane_id, payload);
         let _ = self.app.emit(
             "program-status",
             ProgramStatusEvent {
@@ -177,6 +181,7 @@ impl PaneEvents for EventBridge {
     }
 
     fn on_exit(&self, pane_id: &str, exit_code: Option<u32>) {
+        self.remote.pane_exited(&self.app, pane_id);
         let _ = self.app.emit(
             "pane-exit",
             PaneExit {
@@ -281,6 +286,7 @@ fn pane_ensure(state: State<'_, AppState>, args: EnsureArgs) -> Result<bool, Str
 
 /// Types the Claude Code command into the pane's shell.
 fn launch_claude(state: &AppState, pane_id: &str, cwd: &str, mode: LaunchMode) -> Result<(), String> {
+    state.remote.check_user_write(pane_id)?;
     let mut store = state.sessions.lock();
     let entry = store.map.entry(pane_id.to_string()).or_default();
     let resumable = if mode == LaunchMode::New {
@@ -377,13 +383,77 @@ fn pane_detach(state: State<'_, AppState>, pane_id: String, attach_id: u64) {
     state.pty.detach(&pane_id, attach_id);
 }
 
+/// The user's typing, pasting and mouse input. Refused while a remote client
+/// holds the pane's input lock.
 #[tauri::command]
-fn pane_write(state: State<'_, AppState>, pane_id: String, data: String) -> Result<(), String> {
+fn pane_write(app: AppHandle, state: State<'_, AppState>, pane_id: String, data: String) -> Result<(), String> {
     // Logs keystrokes, so it is only available in debug builds.
     if cfg!(debug_assertions) && std::env::var_os("TC_DEBUG_INPUT").is_some() {
         eprintln!("[tc input] {pane_id} {data:?}");
     }
+    state.remote.user_input(&app, &pane_id, &data)?;
     state.pty.write(&pane_id, data.as_bytes())
+}
+
+/// What the terminal sends by itself in answer to the program's queries.
+/// Never held back, or programs waiting for an answer would stall.
+#[tauri::command]
+fn pane_reply(state: State<'_, AppState>, pane_id: String, data: String) -> Result<(), String> {
+    if !tc_core::remote::is_terminal_reply(&data) {
+        return Err("not a terminal reply".into());
+    }
+    state.pty.write(&pane_id, data.as_bytes())
+}
+
+#[tauri::command]
+fn remote_state(state: State<'_, AppState>) -> remote::RemoteView {
+    state.remote.view()
+}
+
+#[tauri::command]
+fn remote_set_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    port: u16,
+    allowed_peers: Vec<String>,
+    allow_permission_answers: bool,
+    client_name: String,
+) {
+    state
+        .remote
+        .set_config(&app, enabled, port, allowed_peers, allow_permission_answers, client_name);
+}
+
+/// Makes a new bearer token. It is returned once and only its hash is kept.
+#[tauri::command]
+fn remote_new_token(app: AppHandle, state: State<'_, AppState>) -> String {
+    state.remote.new_token(&app)
+}
+
+#[tauri::command]
+fn remote_set_pane_allowed(app: AppHandle, state: State<'_, AppState>, pane_id: String, allowed: bool) {
+    state.remote.set_pane_allowed(&app, &pane_id, allowed);
+}
+
+#[tauri::command]
+fn remote_reclaim(app: AppHandle, state: State<'_, AppState>, pane_id: String) {
+    state.remote.reclaim(&app, &pane_id);
+}
+
+#[tauri::command]
+fn remote_hand_over(app: AppHandle, state: State<'_, AppState>, pane_id: String) {
+    state.remote.hand_over(&app, &pane_id);
+}
+
+#[tauri::command]
+fn remote_stop_all(app: AppHandle, state: State<'_, AppState>) {
+    state.remote.stop_all(&app);
+}
+
+#[tauri::command]
+fn remote_screen_reply(state: State<'_, AppState>, id: u64, text: Option<String>) {
+    state.remote.screen_reply(id, text);
 }
 
 #[tauri::command]
@@ -573,6 +643,7 @@ fn conversation_resume(
     if !type_line {
         return Ok(());
     }
+    state.remote.check_user_write(&pane_id)?;
     state.pty.write(&pane_id, agent.resume_line(&id).as_bytes())
 }
 
@@ -694,6 +765,17 @@ fn on_hook(
     msg: HookMessage,
 ) {
     let update: StatusUpdate = interpret(&msg);
+    if let Some(state) = app.try_state::<AppState>() {
+        let status = update
+            .status
+            .and_then(|s| serde_json::to_value(s).ok())
+            .and_then(|v| v.as_str().map(str::to_string));
+        // The full reply (the status update keeps a short preview).
+        let reply = (update.event == "Stop" && update.last_assistant_message.is_some())
+            .then(|| msg.payload.get("last_assistant_message").and_then(|v| v.as_str()))
+            .flatten();
+        state.remote.on_hook(&update.pane_id, status.as_deref(), reply);
+    }
     // Subagent hooks carry no session id (see interpret).
     if let Some(id) = &update.session_id {
         match update.event.as_str() {
@@ -824,6 +906,9 @@ fn app_hide_to_tray(
 
 #[tauri::command]
 fn app_quit(app: AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.remote.shutdown();
+    }
     quit_app(&app);
 }
 
@@ -901,6 +986,7 @@ pub fn run() {
             )));
             let handle = app.handle().clone();
             let images = Arc::new(Mutex::new(ImageRegistry::default()));
+            let remote = remote::Remote::new(data_dir.clone());
             let image_scans = ImageScans::start(handle.clone(), images.clone());
             {
                 let sessions = sessions.clone();
@@ -911,9 +997,10 @@ pub fn run() {
             let history_path = app.path().app_local_data_dir()?.join("history.db");
             app.manage(AppState {
                 pty: PtyManager::new(Arc::new(EventBridge {
-                    app: handle,
+                    app: handle.clone(),
                     images: images.clone(),
                     scans: image_scans.clone(),
+                    remote: remote.clone(),
                 })),
                 sessions,
                 launcher,
@@ -922,7 +1009,9 @@ pub fn run() {
                 history: Mutex::new(None),
                 images,
                 image_scans,
+                remote: remote.clone(),
             });
+            remote.start_ticker(handle);
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -964,6 +1053,15 @@ pub fn run() {
             pane_attach,
             pane_detach,
             pane_write,
+            pane_reply,
+            remote_state,
+            remote_set_config,
+            remote_new_token,
+            remote_set_pane_allowed,
+            remote_reclaim,
+            remote_hand_over,
+            remote_stop_all,
+            remote_screen_reply,
             pane_resize,
             pane_capture,
             pane_kill,

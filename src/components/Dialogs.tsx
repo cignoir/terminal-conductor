@@ -1,4 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { PROJECT_COLORS, flushDocuments, folderName, shellDirOf, useStore } from "../store";
@@ -6,6 +7,7 @@ import type { CloseAction, Project, ShellName } from "../types";
 import { applySettingsToAll } from "../terminal/cache";
 import { confirmDialog } from "../confirm";
 import { UpdatePanel } from "./UpdatePanel";
+import { type RemoteConfig, listenText, remoteApi } from "../remote";
 import { LANGUAGES, useT, type LanguageSetting, type MessageKey } from "../i18n";
 
 function Modal({
@@ -378,6 +380,96 @@ function HistorySettings({
   );
 }
 
+/**
+ * Remote control settings. Kept by the backend (remote.json) and applied
+ * right away, apart from the dialog's Save.
+ */
+function RemoteSettings() {
+  const t = useT();
+  const remote = useStore((s) => s.remote);
+  const [port, setPort] = useState(String(remote?.port ?? 47821));
+  const [peers, setPeers] = useState(remote?.allowedPeers.join(", ") ?? "");
+  const [name, setName] = useState(remote?.clientName ?? "");
+  const [token, setToken] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  if (!remote) return null;
+
+  const apply = (patch: Partial<RemoteConfig> = {}) =>
+    void remoteApi.setConfig({
+      enabled: remote.enabled,
+      port: Number(port) || 47821,
+      allowedPeers: peers.split(/[\s,]+/).filter(Boolean),
+      allowPermissionAnswers: remote.allowPermissionAnswers,
+      clientName: name,
+      ...patch,
+    });
+
+  const status = listenText(remote, t);
+
+  return (
+    <fieldset className="check-block">
+      <legend className="field__label">{t("remote.settingsTitle")}</legend>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={remote.enabled}
+          disabled={!remote.hasToken && !remote.enabled}
+          onChange={(e) => apply({ enabled: e.target.checked })}
+        />
+        {t("remote.enable")}
+      </label>
+      <span className="field__hint">{remote.hasToken ? status : t("remote.needToken")}</span>
+      <span className="field__hint">{t("remote.enableHint")}</span>
+      <div className="field__grid">
+        <Field label={t("remote.name")} hint={t("remote.nameHint")}>
+          <input value={name} placeholder={t("remote.defaultName")} onChange={(e) => setName(e.target.value)} onBlur={() => apply()} />
+        </Field>
+        <Field label={t("remote.port")}>
+          <input type="number" min={1024} max={65535} value={port} onChange={(e) => setPort(e.target.value)} onBlur={() => apply()} />
+        </Field>
+      </div>
+      <Field label={t("remote.peers")} hint={t("remote.peersHint")}>
+        <input value={peers} placeholder="100.x.y.z" spellCheck={false} onChange={(e) => setPeers(e.target.value)} onBlur={() => apply()} />
+      </Field>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={remote.allowPermissionAnswers}
+          onChange={(e) => apply({ allowPermissionAnswers: e.target.checked })}
+        />
+        {t("remote.allowPermission")}
+      </label>
+      <span className="field__hint">{t("remote.allowPermissionHint")}</span>
+      <div>
+        <button
+          className="btn btn--small"
+          onClick={async () => {
+            if (remote.hasToken && !(await confirmDialog(t("remote.regenerateConfirm")))) return;
+            setCopied(false);
+            setToken(await remoteApi.newToken());
+          }}
+        >
+          {remote.hasToken ? t("remote.regenerate") : t("remote.generate")}
+        </button>
+      </div>
+      {token && (
+        <>
+          <div className="remote__token">
+            <code>{token}</code>
+            <button
+              className="btn btn--small"
+              onClick={() => void writeText(token).then(() => setCopied(true))}
+            >
+              {copied ? t("remote.copied") : t("remote.copy")}
+            </button>
+          </div>
+          <span className="field__hint">{t("remote.tokenOnce")}</span>
+        </>
+      )}
+    </fieldset>
+  );
+}
+
 export function SettingsDialog() {
   const t = useT();
   const settings = useStore((s) => s.settings);
@@ -505,6 +597,7 @@ export function SettingsDialog() {
         enabled={draft.historySearch}
         onChange={(v) => setDraft({ ...draft, historySearch: v })}
       />
+      <RemoteSettings />
       <UpdatePanel />
       <dl className="about">
         <dt>Claude Code</dt>

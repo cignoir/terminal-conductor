@@ -111,6 +111,8 @@ struct Pane {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     alive: Arc<AtomicBool>,
+    /// The process started in the pane (the shell).
+    pid: Option<u32>,
 }
 
 pub struct PtyManager {
@@ -202,11 +204,13 @@ impl PtyManager {
         replay.lock().mark_size(spec.cols.max(10), spec.rows.max(2));
 
         let alive = Arc::new(AtomicBool::new(true));
+        let pid = child.process_id();
         let pane = Arc::new(Pane {
             writer: Arc::new(Mutex::new(Some(writer))),
             master: Mutex::new(Some(pair.master)),
             killer: Mutex::new(child.clone_killer()),
             alive: alive.clone(),
+            pid,
         });
         self.panes.lock().insert(spec.pane_id.clone(), pane.clone());
 
@@ -287,6 +291,26 @@ impl PtyManager {
             start: r.start(),
             sizes: r.sizes.iter().copied().collect(),
         })
+    }
+
+    /// The output from stream position `since` on, as (data, position of
+    /// data[0], end position). A position older than the buffer gives the
+    /// whole buffer (data[0] is then later than `since`).
+    pub fn read_since(&self, pane_id: &str, since: u64, max: usize) -> Option<(Vec<u8>, u64, u64)> {
+        let replay = self.replays.lock().get(pane_id)?.clone();
+        let r = replay.lock();
+        let start = since.clamp(r.start(), r.total);
+        let skip = (start - r.start()) as usize;
+        let data: Vec<u8> = r.data.iter().skip(skip).take(max).copied().collect();
+        let end = start + data.len() as u64;
+        Some((data, start, end))
+    }
+
+    /// The process id of the program started in a running pane.
+    pub fn pid(&self, pane_id: &str) -> Option<u32> {
+        let panes = self.panes.lock();
+        let p = panes.get(pane_id)?;
+        if p.alive.load(Ordering::SeqCst) { p.pid } else { None }
     }
 
     fn replay(&self, pane_id: &str) -> Arc<Mutex<Replay>> {

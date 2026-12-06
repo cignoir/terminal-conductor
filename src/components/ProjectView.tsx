@@ -8,7 +8,7 @@ import { TerminalPane, requestRestart } from "./TerminalPane";
 import { relativeTime } from "../util";
 import { confirmDialog } from "../confirm";
 import { useT } from "../i18n";
-import { FileDown, FolderOpen, Images, Info, MessageSquarePlus, NotebookPen, Pencil, RefreshCw, ScreenShare } from "lucide-react";
+import { FileDown, FolderOpen, Images, Info, MessageSquarePlus, NotebookPen, Pencil, RadioTower, RefreshCw, ScreenShare } from "lucide-react";
 import { IconButton } from "./IconButton";
 import { redrawTerminal } from "../terminal/cache";
 import { ImagePanel } from "./ImagePanel";
@@ -96,6 +96,9 @@ function ProjectHeader({ project }: { project: Project }) {
   const [infoOpen, setInfoOpen] = useState(false);
   const mediaShowing = !!project.imagesOpen && (project.sideTab ?? "media") === "media";
   const notesShowing = !!project.imagesOpen && project.sideTab === "notes";
+  const remoteShowing = !!project.imagesOpen && project.sideTab === "remote";
+  const remoteOn = useStore((s) => !!s.remote?.enabled);
+  const remoteHeld = useStore((s) => !!s.remote?.locks.some((l) => l.state === "remote"));
   const [summaryError, setSummaryError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -187,6 +190,15 @@ function ProjectHeader({ project }: { project: Project }) {
             className={hasNote && !notesShowing ? "icon-btn--dot" : undefined}
             onClick={() => toggleSideTab(project.id, "notes")}
           />
+          {(remoteOn || remoteShowing) && (
+            <IconButton
+              icon={RadioTower}
+              label={remoteShowing ? t("remote.hide") : t("remote.show")}
+              active={remoteShowing}
+              className={remoteHeld && !remoteShowing ? "icon-btn--dot" : undefined}
+              onClick={() => toggleSideTab(project.id, "remote")}
+            />
+          )}
           <IconButton
             icon={Pencil}
             label={t("project.edit")}

@@ -8,6 +8,8 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { type ITheme, Terminal } from "@xterm/xterm";
 import { api } from "../api";
+import { t } from "../i18n";
+import { clientLabel, isTerminalReply, remoteApi, remoteHolds } from "../remote";
 import { useStore } from "../store";
 import type { Settings } from "../types";
 
@@ -100,20 +102,23 @@ class TermEntry {
       // Replayed output may contain queries (e.g. cursor position) that
       // xterm answers; those answers belong to the past, so drop them.
       if (this.suppressInput) return;
-      void api.write(this.paneId, data);
+      // Answers to the program's queries always go through, even while a
+      // remote client holds the pane; the program may be waiting for them.
+      if (isTerminalReply(data)) {
+        void remoteApi.reply(this.paneId, data).catch(() => {});
+        return;
+      }
+      if (!this.userWrite(data)) return;
       // Answering a permission prompt means Claude is working again. No hook
       // fires for that until the tool finishes, so update the badge here.
-      // Focus reports (ESC [ I / ESC [ O) are not answers.
-      if (data !== "[I" && data !== "[O") {
-        const s = useStore.getState();
-        if (s.status[this.paneId] === "needs_permission") {
-          s.set({ status: { ...s.status, [this.paneId]: "working" } });
-        }
+      const s = useStore.getState();
+      if (s.status[this.paneId] === "needs_permission") {
+        s.set({ status: { ...s.status, [this.paneId]: "working" } });
       }
     });
     this.term.onBinary((data) => {
       if (this.suppressInput) return;
-      void api.write(this.paneId, data);
+      this.userWrite(data);
     });
     this.term.onResize(({ cols, rows }) => {
       void api.resize(this.paneId, cols, rows).catch(() => {});
@@ -133,6 +138,43 @@ class TermEntry {
         void this.pasteFromClipboard();
       }
     });
+  }
+
+  /**
+   * Sends the user's typing, pasting or mouse input. Held back (and false
+   * returned) while a remote client holds the pane; the backend refuses it
+   * too.
+   */
+  private userWrite(data: string): boolean {
+    if (remoteHolds(this.paneId)) {
+      this.warnLocked();
+      return false;
+    }
+    void api.write(this.paneId, data).catch((e) => {
+      if (String(e).includes("remote_locked")) this.warnLocked();
+    });
+    return true;
+  }
+
+  private lastWarn = 0;
+
+  private warnLocked() {
+    const now = Date.now();
+    if (now - this.lastWarn < 3000) return;
+    this.lastWarn = now;
+    const s = useStore.getState();
+    s.set({ notice: t("remote.lockedNotice", { name: clientLabel(s.remote, t("remote.defaultName")) }) });
+  }
+
+  /** The visible screen as text (for a remote client). */
+  screenText(): string {
+    const b = this.term.buffer.active;
+    const lines: string[] = [];
+    for (let y = b.viewportY; y < b.viewportY + this.term.rows; y++) {
+      lines.push(b.getLine(y)?.translateToString(true) ?? "");
+    }
+    while (lines.length && !lines[lines.length - 1]) lines.pop();
+    return lines.join("\n");
   }
 
   private async pasteFromClipboard() {
@@ -162,7 +204,7 @@ class TermEntry {
     // Shift+Enter inserts a newline in Claude Code's prompt (sent as Alt+Enter).
     if (e.shiftKey && !e.ctrlKey && !e.altKey && e.key === "Enter") {
       e.preventDefault();
-      void api.write(this.paneId, "\x1b\r");
+      this.userWrite("\x1b\r");
       return false;
     }
     return true;
@@ -282,6 +324,11 @@ function evict() {
     e.dispose();
     entries.delete(id);
   }
+}
+
+/** The pane's visible screen as text, or null if it has no terminal here. */
+export function screenTextOf(paneId: string): string | null {
+  return entries.get(paneId)?.screenText() ?? null;
 }
 
 export function disposeTerminal(paneId: string) {
