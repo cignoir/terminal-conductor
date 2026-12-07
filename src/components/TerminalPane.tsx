@@ -75,7 +75,7 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
   const remoteName = clientLabel(remote, t("remote.defaultName"));
   const remoteHolding = lock?.state === "remote";
   // The user's input is held back: shown as an overlay over the pane.
-  const blocked = remoteHolding || !!lock?.handed;
+  const blocked = remoteHolding;
   const handBack =
     !blocked && !!lock?.reclaimed && !!remote?.enabled && remote.allowedPanes.includes(id);
   useEffect(() => {
@@ -181,7 +181,7 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
           onContextMenu={(e) => e.preventDefault()}
         >
           <div className="pane__overlay-card">
-            <span>{t(remoteHolding ? "remote.holding" : "remote.handed", { name: remoteName })}</span>
+            <span>{t("remote.holding", { name: remoteName })}</span>
             <button className="btn btn--small btn--primary" onClick={() => void remoteApi.reclaim(id)}>
               <Hand size={14} /> {t("remote.reclaim")}
             </button>
@@ -191,8 +191,8 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
       {handBack && (
         <div className="pane__bar">
           <span>{t("remote.reclaimed", { name: remoteName })}</span>
-          <button className="btn btn--small" onClick={() => void remoteApi.handOver(id)}>
-            <Send size={14} /> {t("remote.handOver", { name: remoteName })}
+          <button className="btn btn--small" onClick={() => void remoteApi.userRelease(id)}>
+            <Send size={14} /> {t("remote.userRelease")}
           </button>
         </div>
       )}

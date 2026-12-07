@@ -11,10 +11,8 @@ export type LockInfo = {
   paneId: string;
   state: LockState;
   expiresAt: number | null;
-  /** The user took the pane back and hasn't handed it over. */
+  /** The user took the pane back and hasn't released it. */
   reclaimed: boolean;
-  /** Handed to the client; the user's input waits until they take over. */
-  handed: boolean;
 };
 
 export type LastAction = { at: number; paneId: string; action: string; detail: string };
@@ -51,7 +49,7 @@ export const remoteApi = {
   setPaneAllowed: (paneId: string, allowed: boolean) =>
     invoke<void>("remote_set_pane_allowed", { paneId, allowed }),
   reclaim: (paneId: string) => invoke<void>("remote_reclaim", { paneId }),
-  handOver: (paneId: string) => invoke<void>("remote_hand_over", { paneId }),
+  userRelease: (paneId: string) => invoke<void>("remote_user_release", { paneId }),
   stopAll: () => invoke<void>("remote_stop_all"),
   screenReply: (id: number, text: string | null) =>
     invoke<void>("remote_screen_reply", { id, text }),
@@ -70,13 +68,10 @@ export function lockOf(view: RemoteView | null, paneId: string): LockInfo | unde
   return view?.locks.find((l) => l.paneId === paneId);
 }
 
-/**
- * True while the user's input is held back: the remote client holds the
- * pane, or the user handed it over.
- */
+/** True while the remote client holds the pane: the user's input is held back. */
 export function remoteHolds(paneId: string): boolean {
   const l = lockOf(useStore.getState().remote, paneId);
-  return !!l?.handed || (l?.state === "remote" && (l.expiresAt ?? 0) > Date.now());
+  return l?.state === "remote" && (l.expiresAt ?? 0) > Date.now();
 }
 
 /** The name shown for the remote client. */
@@ -162,7 +157,7 @@ const ACTIONS = [
   "input",
   "refused",
   "reclaimed",
-  "handed_over",
+  "user_released",
   "revoked",
   "expired",
   "token_regenerated",

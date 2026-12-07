@@ -1709,7 +1709,7 @@ mark {
   z-index: 2;
 }
 
-/* Over the pane while the remote client holds it or it was handed over:
+/* Over the pane while the remote client holds it:
    takes the clicks, wheel and focus the terminal would otherwise get. */
 .pane__overlay {
   position: absolute;

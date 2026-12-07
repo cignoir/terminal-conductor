@@ -68,7 +68,6 @@ export function RemotePanel() {
               const allowed = remote.allowedPanes.includes(id);
               const lock = lockOf(remote, id);
               const holding = lock?.state === "remote";
-              const handed = !!lock?.handed;
               return (
                 <li key={id} className={`remote__pane ${holding ? "remote__pane--remote" : ""}`}>
                   <input
@@ -84,22 +83,20 @@ export function RemotePanel() {
                   <span className={`remote__chip ${holding ? "remote__chip--remote" : ""}`}>
                     {holding
                       ? t("remote.lockRemote", { name })
-                      : handed
-                        ? t("remote.lockHanded", { name })
-                        : lock?.state === "user"
+                      : lock?.state === "user"
                         ? t("remote.lockUser")
                         : t("remote.lockFree")}
                   </span>
                   <span className="remote__meta">
                     <StatusBadge status={status[id]} />{" "}
-                    {(holding || handed) && (
+                    {holding && (
                       <button className="btn btn--small" onClick={() => void remoteApi.reclaim(id)}>
                         {t("remote.reclaim")}
                       </button>
                     )}
-                    {!holding && !handed && (lock?.reclaimed || lock?.state === "user") && allowed && (
-                      <button className="btn btn--small" onClick={() => void remoteApi.handOver(id)}>
-                        {t("remote.handOver", { name })}
+                    {!holding && (lock?.reclaimed || lock?.state === "user") && allowed && (
+                      <button className="btn btn--small" onClick={() => void remoteApi.userRelease(id)}>
+                        {t("remote.userRelease")}
                       </button>
                     )}
                   </span>

@@ -357,9 +357,9 @@ impl Remote {
         Ok(())
     }
 
-    /// Err while the user's input is held back (for launch and resume).
+    /// Err while the remote client holds the pane (for launch and resume).
     pub fn check_user_write(&self, pane_id: &str) -> Result<(), String> {
-        if self.locks.lock().blocks_user(pane_id, now_ms()) {
+        if self.locks.lock().remote_holds(pane_id, now_ms()) {
             Err("remote_locked".into())
         } else {
             Ok(())
@@ -373,9 +373,11 @@ impl Remote {
         self.changed(app);
     }
 
-    pub fn hand_over(&self, app: &AppHandle, pane_id: &str) {
-        self.locks.lock().hand_over(pane_id);
-        self.log("user", pane_id, "handed_over", "");
+    /// The user is done with the pane: it is free again.
+    pub fn user_release(&self, app: &AppHandle, pane_id: &str) {
+        if self.locks.lock().user_release(pane_id, now_ms()) {
+            self.log("user", pane_id, "user_released", "");
+        }
         self.changed(app);
     }
 
@@ -530,7 +532,7 @@ impl Remote {
                         .lock()
                         .infos(now)
                         .into_iter()
-                        .filter(|i| i.state == LockState::Remote || i.handed)
+                        .filter(|i| i.state == LockState::Remote)
                         .map(|i| i.pane_id)
                         .collect();
                     let mut changed = !expired.is_empty();
@@ -946,7 +948,6 @@ impl Remote {
                     "status": if ai.is_some() { st.status.clone() } else { None },
                     "lastMessage": if ai.is_some() { st.last_message.clone() } else { None },
                     "lock": self.locks.lock().state(&pane, now),
-                    "handedOver": self.locks.lock().info(&pane, now).handed,
                 })
             })
             .collect();

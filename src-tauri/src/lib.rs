@@ -442,8 +442,8 @@ fn remote_reclaim(app: AppHandle, state: State<'_, AppState>, pane_id: String) {
 }
 
 #[tauri::command]
-fn remote_hand_over(app: AppHandle, state: State<'_, AppState>, pane_id: String) {
-    state.remote.hand_over(&app, &pane_id);
+fn remote_user_release(app: AppHandle, state: State<'_, AppState>, pane_id: String) {
+    state.remote.user_release(&app, &pane_id);
 }
 
 #[tauri::command]
@@ -1063,7 +1063,7 @@ pub fn run() {
             remote_new_token,
             remote_set_pane_allowed,
             remote_reclaim,
-            remote_hand_over,
+            remote_user_release,
             remote_stop_all,
             remote_screen_reply,
             pane_resize,
