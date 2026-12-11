@@ -339,6 +339,7 @@ fn pane_ensure(state: State<'_, AppState>, args: EnsureArgs) -> Result<bool, Str
         args.rows,
     );
     state.pty.spawn(spec)?;
+    state.remote.pane_started(&args.pane_id);
     state.pane_cwds.lock().insert(args.pane_id.clone(), args.cwd.clone());
     if let Some(mode) = args.launch {
         launch_claude(&state, &args.pane_id, &args.cwd, mode)?;

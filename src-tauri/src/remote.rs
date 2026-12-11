@@ -321,6 +321,10 @@ impl Remote {
         }
     }
 
+    pub fn pane_started(&self, pane_id: &str) {
+        self.status.lock().remove(pane_id);
+    }
+
     pub fn pane_exited(&self, app: &AppHandle, pane_id: &str) {
         if let Some(s) = self.status.lock().get_mut(pane_id) {
             s.status = Some("exited".into());
@@ -624,10 +628,7 @@ impl Remote {
     /// user allowed answering. An unknown state refuses everything.
     fn status_allows(&self, pane_id: &str, ai: &str) -> Result<(), &'static str> {
         let st = self.status.lock().get(pane_id).cloned().unwrap_or_default();
-        if st.agent.as_deref() != Some(ai) {
-            return Err("status_unknown");
-        }
-        match st.status.as_deref() {
+        match effective_status(&st, ai) {
             // While the AI works, Claude Code and agy queue what is typed
             // and send it next; Esc interrupts.
             Some("idle" | "done" | "error" | "working") => Ok(()),
@@ -939,14 +940,20 @@ impl Remote {
                 } else {
                     None
                 };
+                let status = ai.and_then(|a| effective_status(&st, a)).map(str::to_string);
+                let last_message = if ai.is_some() && st.agent.as_deref() == ai {
+                    st.last_message.clone()
+                } else {
+                    None
+                };
                 json!({
                     "paneId": pane,
                     "project": names.get(project).cloned().unwrap_or_default(),
                     "role": if role == "claude" { "top" } else { "bottom" },
                     "allowed": ok,
                     "ai": ai,
-                    "status": if ai.is_some() { st.status.clone() } else { None },
-                    "lastMessage": if ai.is_some() { st.last_message.clone() } else { None },
+                    "status": status,
+                    "lastMessage": last_message,
                     "lock": self.locks.lock().state(&pane, now),
                 })
             })
@@ -1119,6 +1126,23 @@ fn decode_b64(s: &str) -> Option<String> {
         .map(|m| m.chars().take(MAX_MESSAGE_CHARS).collect())
 }
 
+/// Effective status for `ai` running in a pane.
+///
+/// Unlike Claude Code (which fires a SessionStart hook on launch), Antigravity
+/// CLI only emits OSC 7501 once a turn starts. When `agy.exe` is already
+/// running in the pane before any OSC 7501 from it has arrived (or right after
+/// switching a pane from Claude Code to agy), treat it as `idle`. Once agy
+/// reports a status (including `needs_permission` or `exited`), honour it.
+fn effective_status<'a>(st: &'a PaneStatus, ai: &str) -> Option<&'a str> {
+    if st.agent.as_deref() == Some(ai) {
+        st.status.as_deref()
+    } else if ai == "agy" {
+        Some("idle")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1154,5 +1178,36 @@ mod tests {
             hash_token("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn agy_defaults_to_idle_before_first_osc7501() {
+        let empty = PaneStatus::default();
+        assert_eq!(effective_status(&empty, "agy"), Some("idle"));
+        assert_eq!(effective_status(&empty, "claude"), None);
+
+        // Switching a pane from Claude Code to agy before agy's first turn.
+        let prev_claude = PaneStatus {
+            agent: Some("claude".into()),
+            status: Some("idle".into()),
+            last_message: Some("hi".into()),
+            updated_at: 1,
+        };
+        assert_eq!(effective_status(&prev_claude, "agy"), Some("idle"));
+
+        // Once agy reports blocked or exited, honour it strictly.
+        let blocked = PaneStatus {
+            agent: Some("agy".into()),
+            status: Some("needs_permission".into()),
+            ..Default::default()
+        };
+        assert_eq!(effective_status(&blocked, "agy"), Some("needs_permission"));
+
+        let exited = PaneStatus {
+            agent: Some("agy".into()),
+            status: Some("exited".into()),
+            ..Default::default()
+        };
+        assert_eq!(effective_status(&exited, "agy"), Some("exited"));
     }
 }
