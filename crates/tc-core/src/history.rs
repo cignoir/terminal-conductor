@@ -711,15 +711,107 @@ fn parse_codex(path: &Path, titles: &HashMap<String, String>) -> Option<Parsed> 
 
 /// The first `file:///C:/...` entry of a JSON array of URIs, as a Windows path.
 fn first_file_uri(uris: &str) -> Option<String> {
-    let list: Vec<String> = serde_json::from_str(uris).ok()?;
-    let uri = list.into_iter().find(|u| u.starts_with("file://"))?;
-    let path = uri.trim_start_matches("file://").trim_start_matches('/');
-    let decoded = percent_decode(path);
-    Some(if cfg!(windows) {
-        decoded.replace('/', "\\")
+    file_uris(uris).into_iter().next()
+}
+
+/// All `file:///C:/...` entries of a JSON array of URIs, as local paths.
+fn file_uris(uris: &str) -> Vec<String> {
+    let Ok(list) = serde_json::from_str::<Vec<String>>(uris) else {
+        return Vec::new();
+    };
+    list.into_iter()
+        .filter(|u| u.starts_with("file://"))
+        .map(|uri| {
+            let path = uri.trim_start_matches("file://").trim_start_matches('/');
+            let decoded = percent_decode(path);
+            if cfg!(windows) {
+                decoded.replace('/', "\\")
+            } else {
+                format!("/{decoded}")
+            }
+        })
+        .collect()
+}
+
+fn normalize_folder(path: &str) -> String {
+    let s = path.replace('/', "\\");
+    let trimmed = s.trim_end_matches('\\');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
     } else {
-        format!("/{decoded}")
-    })
+        trimmed.to_string()
+    }
+}
+
+fn agy_data_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(|h| Path::new(&h).join(".gemini").join("antigravity-cli"))
+}
+
+fn agy_transcript_in(brain_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
+    if !is_safe_id(conversation_id) {
+        return None;
+    }
+    let path = brain_dir
+        .join(conversation_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    path.is_file().then_some(path)
+}
+
+/// The transcript file of an Antigravity CLI conversation, if it exists.
+pub fn agy_transcript_path(conversation_id: &str) -> Option<PathBuf> {
+    agy_transcript_in(&agy_data_dir()?.join("brain"), conversation_id)
+}
+
+/// The most recently modified Antigravity CLI conversation for `cwd` whose
+/// `transcript.jsonl` exists on disk.
+pub fn latest_agy_conversation(cwd: &str) -> Option<(String, PathBuf)> {
+    let dir = agy_data_dir()?;
+    latest_agy_conversation_in(&dir.join("conversation_summaries.db"), &dir.join("brain"), cwd)
+}
+
+fn latest_agy_conversation_in(
+    db_path: &Path,
+    brain_dir: &Path,
+    cwd: &str,
+) -> Option<(String, PathBuf)> {
+    let target = normalize_folder(cwd);
+    if target.is_empty() || !db_path.is_file() {
+        return None;
+    }
+    let src = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let mut stmt = src
+        .prepare(
+            "SELECT conversation_id, workspace_uris, last_modified_time
+             FROM conversation_summaries WHERE coalesce(nesting_depth, 0) = 0",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })
+        .ok()?;
+
+    let mut best: Option<((i64, String), String, PathBuf)> = None;
+    for row in rows.flatten() {
+        let (id, uris, modified) = row;
+        if !file_uris(&uris).iter().any(|u| normalize_folder(u) == target) {
+            continue;
+        }
+        let Some(transcript) = agy_transcript_in(brain_dir, &id) else {
+            continue;
+        };
+        let key = (parse_time_ms(&modified).unwrap_or(0), modified);
+        if best.as_ref().is_none_or(|(b, _, _)| key > *b) {
+            best = Some((key, id, transcript));
+        }
+    }
+    best.map(|(_, id, path)| (id, path))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -853,6 +945,68 @@ mod tests {
         // A second refresh reads nothing new and keeps the results.
         assert!(index.refresh(&|_| {}));
         assert_eq!(index.search("", 10).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_latest_agy_conversation_for_cwd() {
+        let root = tmp("agy-latest");
+        let db_path = root.join("conversation_summaries.db");
+        let brain = root.join("brain");
+        let make_transcript = |id: &str| {
+            let p = brain.join(id).join(".system_generated").join("logs").join("transcript.jsonl");
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "{}\n").unwrap();
+            p
+        };
+        let _old = make_transcript("conv-old");
+        let new_path = make_transcript("conv-new");
+        let _other = make_transcript("conv-other");
+        let _sub = make_transcript("conv-sub");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT,
+                workspace_uris TEXT,
+                last_modified_time TEXT,
+                nesting_depth INTEGER
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            params!["conv-old", r#"["file:///G:/workspace/alpha"]"#, "2026-12-11 10:00:00+00:00", 0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            params!["conv-new", r#"["file:///g:/workspace/alpha/"]"#, "2026-12-11 11:00:00+00:00", 0],
+        )
+        .unwrap();
+        // Newer, but no transcript file on disk: must be skipped.
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            params!["conv-missing", r#"["file:///G:/workspace/alpha"]"#, "2026-12-11 12:00:00+00:00", 0],
+        )
+        .unwrap();
+        // Subagent conversation (nesting_depth > 0): must be skipped.
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            params!["conv-sub", r#"["file:///G:/workspace/alpha"]"#, "2026-12-11 13:00:00+00:00", 1],
+        )
+        .unwrap();
+        // Different folder.
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            params!["conv-other", r#"["file:///G:/workspace/beta"]"#, "2026-12-11 14:00:00+00:00", 0],
+        )
+        .unwrap();
+        drop(conn);
+
+        let found = latest_agy_conversation_in(&db_path, &brain, r"G:\workspace\alpha").unwrap();
+        assert_eq!(found, ("conv-new".to_string(), new_path));
+        assert!(latest_agy_conversation_in(&db_path, &brain, r"G:\workspace\none").is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

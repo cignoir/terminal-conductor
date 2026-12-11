@@ -32,6 +32,9 @@ struct AppState {
     /// Media the AI mentioned, per top pane (see tc_core::images).
     images: Arc<Mutex<ImageRegistry>>,
     image_scans: ImageScans,
+    /// Working folder each pane was started in, for looking up Antigravity
+    /// transcripts on OSC 7501 status updates.
+    pane_cwds: Arc<Mutex<std::collections::HashMap<String, String>>>,
     remote: Arc<remote::Remote>,
 }
 
@@ -40,6 +43,8 @@ struct AppState {
 enum ImageJob {
     /// Read new lines of a top pane's Claude Code transcript.
     Transcript { pane_id: String, session_id: String },
+    /// Read new lines of the latest Antigravity CLI transcript for `cwd`.
+    AgyTranscript { pane_id: String, cwd: String },
     /// A `file://` link from some pane's output, for the project's panel.
     Link { pane_id: String, uri: String },
 }
@@ -66,6 +71,21 @@ impl ImageScans {
                         let changed = match job {
                             ImageJob::Transcript { pane_id, session_id } => {
                                 let Some(mut job) = images.lock().begin_scan(&pane_id, &session_id) else {
+                                    continue;
+                                };
+                                let found = job.run();
+                                images.lock().finish_scan(job, found).map(|items| (pane_id, items))
+                            }
+                            ImageJob::AgyTranscript { pane_id, cwd } => {
+                                let Some((conv_id, path)) =
+                                    tc_core::history::latest_agy_conversation(&cwd)
+                                else {
+                                    continue;
+                                };
+                                let Some(mut job) = images
+                                    .lock()
+                                    .begin_agy_scan(&pane_id, &conv_id, path, &cwd)
+                                else {
                                     continue;
                                 };
                                 let found = job.run();
@@ -134,6 +154,36 @@ impl ImageScans {
             }
         });
     }
+
+    fn request_agy(&self, pane_id: &str, cwd: &str) {
+        let Some((project, _)) = pane_id.rsplit_once(':') else { return };
+        let target = format!("{project}:claude");
+        let _ = self.0.send(ImageJob::AgyTranscript {
+            pane_id: target,
+            cwd: cwd.to_string(),
+        });
+    }
+
+    /// Scans now and again shortly after `done`, in case Antigravity is still
+    /// flushing its final reply to `transcript.jsonl`.
+    fn request_agy_settled(&self, pane_id: &str, cwd: &str) {
+        let Some((project, _)) = pane_id.rsplit_once(':') else { return };
+        let target = format!("{project}:claude");
+        let _ = self.0.send(ImageJob::AgyTranscript {
+            pane_id: target.clone(),
+            cwd: cwd.to_string(),
+        });
+        let (tx, cwd) = (self.0.clone(), cwd.to_string());
+        let _ = std::thread::Builder::new().name("image-rescan-agy".into()).spawn(move || {
+            for delay in [800, 3000] {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                let job = ImageJob::AgyTranscript { pane_id: target.clone(), cwd: cwd.clone() };
+                if tx.send(job).is_err() {
+                    return;
+                }
+            }
+        });
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -147,6 +197,7 @@ struct EventBridge {
     app: AppHandle,
     images: Arc<Mutex<ImageRegistry>>,
     scans: ImageScans,
+    pane_cwds: Arc<Mutex<std::collections::HashMap<String, String>>>,
     remote: Arc<remote::Remote>,
 }
 
@@ -167,6 +218,16 @@ struct ProgramStatusEvent {
 impl PaneEvents for EventBridge {
     fn on_program_status(&self, pane_id: &str, payload: &str) {
         self.remote.on_program_status(pane_id, payload);
+        let fields = tc_core::remote::program_fields(payload);
+        if fields.get("app").copied() == Some("antigravity") {
+            if let Some(cwd) = self.pane_cwds.lock().get(pane_id).cloned() {
+                match fields.get("state").copied() {
+                    Some("working" | "blocked") => self.scans.request_agy(pane_id, &cwd),
+                    Some("done") => self.scans.request_agy_settled(pane_id, &cwd),
+                    _ => {}
+                }
+            }
+        }
         let _ = self.app.emit(
             "program-status",
             ProgramStatusEvent {
@@ -278,6 +339,7 @@ fn pane_ensure(state: State<'_, AppState>, args: EnsureArgs) -> Result<bool, Str
         args.rows,
     );
     state.pty.spawn(spec)?;
+    state.pane_cwds.lock().insert(args.pane_id.clone(), args.cwd.clone());
     if let Some(mode) = args.launch {
         launch_claude(&state, &args.pane_id, &args.cwd, mode)?;
     }
@@ -990,6 +1052,7 @@ pub fn run() {
             )));
             let handle = app.handle().clone();
             let images = Arc::new(Mutex::new(ImageRegistry::default()));
+            let pane_cwds = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let remote = remote::Remote::new(data_dir.clone());
             let image_scans = ImageScans::start(handle.clone(), images.clone());
             {
@@ -1004,6 +1067,7 @@ pub fn run() {
                     app: handle.clone(),
                     images: images.clone(),
                     scans: image_scans.clone(),
+                    pane_cwds: pane_cwds.clone(),
                     remote: remote.clone(),
                 })),
                 sessions,
@@ -1013,6 +1077,7 @@ pub fn run() {
                 history: Mutex::new(None),
                 images,
                 image_scans,
+                pane_cwds,
                 remote: remote.clone(),
             });
             remote.start_ticker(handle);

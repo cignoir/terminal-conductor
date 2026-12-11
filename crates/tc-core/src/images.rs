@@ -2,10 +2,14 @@
 //! mentions, for the image panel. HTML files are only listed (the UI opens
 //! them in the browser); they are never served to the webview.
 //!
-//! Two sources feed it:
+//! Three sources feed it:
 //! - Claude Code's transcript. Only the assistant's own output counts: text
 //!   blocks and the path arguments of its tool calls. User messages and tool
 //!   results are skipped.
+//! - Antigravity CLI's transcript (`brain/<id>/.system_generated/logs/transcript.jsonl`).
+//!   Only model planner responses (`PLANNER_RESPONSE`) count: reply text and
+//!   path arguments of its tool calls. User inputs and tool results (`GENERIC`)
+//!   are skipped.
 //! - `file://` hyperlinks (OSC 8) in a pane's output, which other CLIs put on
 //!   the files they mention. Claude Code doesn't emit these.
 //!
@@ -425,6 +429,75 @@ pub fn mentions_in_line(line: &str) -> Vec<Mention> {
     out
 }
 
+/// Image mentions in one Antigravity CLI transcript line (a JSON object).
+/// Only model planner responses count (`content` text and path-like tool_call
+/// arguments); user inputs, thinking blocks, and tool results (`GENERIC`) are
+/// skipped.
+pub fn mentions_in_agy_line(line: &str, cwd: &str) -> Vec<Mention> {
+    if !line.contains("\"PLANNER_RESPONSE\"") || !has_image_ext(&line.to_ascii_lowercase()) {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Vec::new();
+    };
+    if v.get("type").and_then(|t| t.as_str()) != Some("PLANNER_RESPONSE")
+        || v.get("source").and_then(|s| s.as_str()) != Some("MODEL")
+    {
+        return Vec::new();
+    }
+    let at = v
+        .get("created_at")
+        .and_then(|t| t.as_str())
+        .and_then(parse_iso_ms)
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    let mut push = |candidate: String| {
+        if !out.iter().any(|m: &Mention| m.candidate == candidate) {
+            out.push(Mention {
+                candidate,
+                cwd: cwd.to_string(),
+                at,
+            });
+        }
+    };
+    if let Some(t) = v.get("content").and_then(|c| c.as_str()) {
+        extract_candidates(t).into_iter().for_each(&mut push);
+    }
+    if let Some(calls) = v.get("tool_calls").and_then(|c| c.as_array()) {
+        for call in calls {
+            let Some(args) = call.get("args").and_then(|a| a.as_object()) else {
+                continue;
+            };
+            for (k, val) in args {
+                if !is_path_key(k) {
+                    continue;
+                }
+                let Some(raw) = val.as_str() else { continue };
+                // Antigravity stores tool arg values as JSON-encoded strings
+                // (e.g. "\"C:\\\\a\\\\b.png\""). Unwrap one layer if quoted.
+                let owned;
+                let s = if raw.starts_with('"') && raw.ends_with('"') {
+                    match serde_json::from_str::<String>(raw) {
+                        Ok(u) => {
+                            owned = u;
+                            owned.as_str()
+                        }
+                        Err(_) => raw,
+                    }
+                } else {
+                    raw
+                };
+                let trimmed = s.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if EXTENSIONS.iter().any(|e| lower.ends_with(&format!(".{e}"))) {
+                    push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Milliseconds since the epoch for "2026-11-12T08:54:59.301Z".
 pub fn parse_iso_ms(s: &str) -> Option<u64> {
     let b = s.as_bytes();
@@ -451,15 +524,37 @@ pub fn parse_iso_ms(s: &str) -> Option<u64> {
     (t >= 0).then(|| (t * 1000 + ms) as u64)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscriptKind {
+    Claude,
+    Agy,
+}
+
 /// Reads a transcript incrementally. Only complete lines are consumed.
 pub struct TranscriptTail {
     pub path: PathBuf,
+    kind: TranscriptKind,
+    cwd: String,
     offset: u64,
 }
 
 impl TranscriptTail {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, offset: 0 }
+        Self {
+            path,
+            kind: TranscriptKind::Claude,
+            cwd: String::new(),
+            offset: 0,
+        }
+    }
+
+    pub fn new_agy(path: PathBuf, cwd: String) -> Self {
+        Self {
+            path,
+            kind: TranscriptKind::Agy,
+            cwd,
+            offset: 0,
+        }
     }
 
     pub fn read_new(&mut self) -> Vec<Mention> {
@@ -485,7 +580,11 @@ impl TranscriptTail {
                         break; // still being written
                     }
                     self.offset += n as u64;
-                    out.extend(mentions_in_line(&String::from_utf8_lossy(&line)));
+                    let text = String::from_utf8_lossy(&line);
+                    match self.kind {
+                        TranscriptKind::Claude => out.extend(mentions_in_line(&text)),
+                        TranscriptKind::Agy => out.extend(mentions_in_agy_line(&text, &self.cwd)),
+                    }
                 }
             }
         }
@@ -596,6 +695,31 @@ impl ImageRegistry {
         Some(ScanJob {
             pane_id: pane_id.to_string(),
             session_id: session_id.to_string(),
+            tail,
+        })
+    }
+
+    /// Starts a scan of an Antigravity CLI conversation transcript.
+    pub fn begin_agy_scan(
+        &mut self,
+        pane_id: &str,
+        conversation_id: &str,
+        path: PathBuf,
+        cwd: &str,
+    ) -> Option<ScanJob> {
+        let key = format!("agy:{conversation_id}");
+        let pane = self.panes.entry(pane_id.to_string()).or_default();
+        if pane.session_id.as_deref() != Some(key.as_str()) {
+            pane.session_id = Some(key.clone());
+            pane.tail = None;
+        }
+        let tail = match pane.tail.take() {
+            Some(t) => t,
+            None => TranscriptTail::new_agy(path, cwd.to_string()),
+        };
+        Some(ScanJob {
+            pane_id: pane_id.to_string(),
+            session_id: key,
             tail,
         })
     }
@@ -1064,5 +1188,21 @@ mod tests {
         reg.clear("p:claude");
         assert!(!reg.first_link("p:claude", &uri), "nor after clearing the list");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_transcript_mentions_only_model_planner_responses() {
+        let user = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-11T15:45:08Z","content":"see C:\\w\\user.png"}"#;
+        assert!(mentions_in_agy_line(user, r"C:\w").is_empty());
+
+        let tool_res = r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-11T15:45:10Z","content":"C:\\w\\dir_listing.png"}"#;
+        assert!(mentions_in_agy_line(tool_res, r"C:\w").is_empty());
+
+        let reply = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-11T15:46:27Z","thinking":"ignore C:\\w\\thought.png","content":"Saved to out\\a.png and C:\\w\\shot 1.png","tool_calls":[{"name":"read_file","args":{"Path":"\"C:\\\\w\\\\my shot.png\""}},{"name":"run_command","args":{"CommandLine":"\"dir C:\\\\w\\\\b.png\""}}]}"#;
+        let m = mentions_in_agy_line(reply, r"C:\w");
+        let c: Vec<&str> = m.iter().map(|x| x.candidate.as_str()).collect();
+        assert_eq!(c, vec![r"out\a.png", r"C:\w\shot 1.png", r"C:\w\my shot.png"]);
+        assert_eq!(m[0].cwd, r"C:\w");
+        assert_eq!(m[0].at, parse_iso_ms("2026-12-11T15:46:27Z").unwrap());
     }
 }
