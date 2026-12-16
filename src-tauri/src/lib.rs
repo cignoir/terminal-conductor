@@ -45,6 +45,8 @@ enum ImageJob {
     Transcript { pane_id: String, session_id: String },
     /// Read new lines of the latest Antigravity CLI transcript for `cwd`.
     AgyTranscript { pane_id: String, cwd: String },
+    /// Read new lines of the latest Codex CLI transcript for `cwd`.
+    CodexTranscript { pane_id: String, cwd: String },
     /// A `file://` link from some pane's output, for the project's panel.
     Link { pane_id: String, uri: String },
 }
@@ -85,6 +87,21 @@ impl ImageScans {
                                 let Some(mut job) = images
                                     .lock()
                                     .begin_agy_scan(&pane_id, &conv_id, path, &cwd)
+                                else {
+                                    continue;
+                                };
+                                let found = job.run();
+                                images.lock().finish_scan(job, found).map(|items| (pane_id, items))
+                            }
+                            ImageJob::CodexTranscript { pane_id, cwd } => {
+                                let Some((conv_id, path)) =
+                                    tc_core::history::latest_codex_conversation(&cwd)
+                                else {
+                                    continue;
+                                };
+                                let Some(mut job) = images
+                                    .lock()
+                                    .begin_codex_scan(&pane_id, &conv_id, path, &cwd)
                                 else {
                                     continue;
                                 };
@@ -184,6 +201,36 @@ impl ImageScans {
             }
         });
     }
+
+    fn request_codex(&self, pane_id: &str, cwd: &str) {
+        let Some((project, _)) = pane_id.rsplit_once(':') else { return };
+        let target = format!("{project}:claude");
+        let _ = self.0.send(ImageJob::CodexTranscript {
+            pane_id: target,
+            cwd: cwd.to_string(),
+        });
+    }
+
+    /// Scans now and again shortly after `done`/`idle`, in case Codex is still
+    /// flushing its final reply to its session `.jsonl`.
+    fn request_codex_settled(&self, pane_id: &str, cwd: &str) {
+        let Some((project, _)) = pane_id.rsplit_once(':') else { return };
+        let target = format!("{project}:claude");
+        let _ = self.0.send(ImageJob::CodexTranscript {
+            pane_id: target.clone(),
+            cwd: cwd.to_string(),
+        });
+        let (tx, cwd) = (self.0.clone(), cwd.to_string());
+        let _ = std::thread::Builder::new().name("image-rescan-codex".into()).spawn(move || {
+            for delay in [800, 3000] {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                let job = ImageJob::CodexTranscript { pane_id: target.clone(), cwd: cwd.clone() };
+                if tx.send(job).is_err() {
+                    return;
+                }
+            }
+        });
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -219,13 +266,21 @@ impl PaneEvents for EventBridge {
     fn on_program_status(&self, pane_id: &str, payload: &str) {
         self.remote.on_program_status(pane_id, payload);
         let fields = tc_core::remote::program_fields(payload);
-        if fields.get("app").copied() == Some("antigravity") {
-            if let Some(cwd) = self.pane_cwds.lock().get(pane_id).cloned() {
-                match fields.get("state").copied() {
-                    Some("working" | "blocked") => self.scans.request_agy(pane_id, &cwd),
-                    Some("done") => self.scans.request_agy_settled(pane_id, &cwd),
-                    _ => {}
+        if let Some(cwd) = self.pane_cwds.lock().get(pane_id).cloned() {
+            match (fields.get("app").copied(), fields.get("state").copied()) {
+                (Some("antigravity"), Some("working" | "blocked")) => {
+                    self.scans.request_agy(pane_id, &cwd);
                 }
+                (Some("antigravity"), Some("done")) => {
+                    self.scans.request_agy_settled(pane_id, &cwd);
+                }
+                (Some("codex"), Some("working" | "blocked")) => {
+                    self.scans.request_codex(pane_id, &cwd);
+                }
+                (Some("codex"), Some("done" | "idle")) => {
+                    self.scans.request_codex_settled(pane_id, &cwd);
+                }
+                _ => {}
             }
         }
         let _ = self.app.emit(

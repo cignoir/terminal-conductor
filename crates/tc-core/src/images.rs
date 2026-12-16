@@ -2,7 +2,7 @@
 //! mentions, for the image panel. HTML files are only listed (the UI opens
 //! them in the browser); they are never served to the webview.
 //!
-//! Three sources feed it:
+//! Four sources feed it:
 //! - Claude Code's transcript. Only the assistant's own output counts: text
 //!   blocks and the path arguments of its tool calls. User messages and tool
 //!   results are skipped.
@@ -10,6 +10,9 @@
 //!   Only model planner responses (`PLANNER_RESPONSE`) count: reply text and
 //!   path arguments of its tool calls. User inputs and tool results (`GENERIC`)
 //!   are skipped.
+//! - Codex CLI's transcript (`~/.codex/sessions/.../rollout-*.jsonl`). Only
+//!   assistant `response_item` messages count; user/developer messages and
+//!   tool outputs are skipped.
 //! - `file://` hyperlinks (OSC 8) in a pane's output, which other CLIs put on
 //!   the files they mention. Claude Code doesn't emit these.
 //!
@@ -41,6 +44,9 @@ pub const THUMB_SIZE: u32 = 256;
 /// File links remembered per pane, so redraws don't re-add them.
 const MAX_SEEN_LINKS: usize = 4096;
 const THUMB_CACHE_BYTES: usize = 48 * 1024 * 1024;
+/// On the first scan of a huge transcript (e.g. a multi-GB Codex rollout),
+/// start this far from the end instead of scanning from byte 0.
+const MAX_INITIAL_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Characters that end a path when scanning backwards from its extension.
 fn is_delimiter(c: char) -> bool {
@@ -498,6 +504,55 @@ pub fn mentions_in_agy_line(line: &str, cwd: &str) -> Vec<Mention> {
     out
 }
 
+/// Image mentions in one Codex CLI transcript line (a JSON object).
+/// Only assistant `response_item` messages count; user/developer messages,
+/// reasoning, and tool outputs are skipped.
+pub fn mentions_in_codex_line(line: &str, cwd: &str) -> Vec<Mention> {
+    if !line.contains("\"response_item\"")
+        || !line.contains("\"assistant\"")
+        || !has_image_ext(&line.to_ascii_lowercase())
+    {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Vec::new();
+    };
+    if v.get("type").and_then(|t| t.as_str()) != Some("response_item") {
+        return Vec::new();
+    }
+    let Some(payload) = v.get("payload") else {
+        return Vec::new();
+    };
+    if payload.get("type").and_then(|t| t.as_str()) != Some("message")
+        || payload.get("role").and_then(|r| r.as_str()) != Some("assistant")
+    {
+        return Vec::new();
+    }
+    let at = v
+        .get("timestamp")
+        .and_then(|t| t.as_str())
+        .and_then(parse_iso_ms)
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    let mut push = |candidate: String| {
+        if !out.iter().any(|m: &Mention| m.candidate == candidate) {
+            out.push(Mention {
+                candidate,
+                cwd: cwd.to_string(),
+                at,
+            });
+        }
+    };
+    if let Some(blocks) = payload.get("content").and_then(|c| c.as_array()) {
+        for b in blocks {
+            if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                extract_candidates(t).into_iter().for_each(&mut push);
+            }
+        }
+    }
+    out
+}
+
 /// Milliseconds since the epoch for "2026-11-12T08:54:59.301Z".
 pub fn parse_iso_ms(s: &str) -> Option<u64> {
     let b = s.as_bytes();
@@ -528,6 +583,7 @@ pub fn parse_iso_ms(s: &str) -> Option<u64> {
 enum TranscriptKind {
     Claude,
     Agy,
+    Codex,
 }
 
 /// Reads a transcript incrementally. Only complete lines are consumed.
@@ -536,6 +592,8 @@ pub struct TranscriptTail {
     kind: TranscriptKind,
     cwd: String,
     offset: u64,
+    /// When starting mid-file on a huge log, discard the first partial line.
+    skip_partial: bool,
 }
 
 impl TranscriptTail {
@@ -545,6 +603,7 @@ impl TranscriptTail {
             kind: TranscriptKind::Claude,
             cwd: String::new(),
             offset: 0,
+            skip_partial: false,
         }
     }
 
@@ -554,6 +613,23 @@ impl TranscriptTail {
             kind: TranscriptKind::Agy,
             cwd,
             offset: 0,
+            skip_partial: false,
+        }
+    }
+
+    pub fn new_codex(path: PathBuf, cwd: String) -> Self {
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let (offset, skip_partial) = if len > MAX_INITIAL_TAIL_BYTES {
+            (len - MAX_INITIAL_TAIL_BYTES, true)
+        } else {
+            (0, false)
+        };
+        Self {
+            path,
+            kind: TranscriptKind::Codex,
+            cwd,
+            offset,
+            skip_partial,
         }
     }
 
@@ -565,6 +641,7 @@ impl TranscriptTail {
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         if len < self.offset {
             self.offset = 0;
+            self.skip_partial = false;
         }
         if f.seek(SeekFrom::Start(self.offset)).is_err() {
             return out;
@@ -580,10 +657,17 @@ impl TranscriptTail {
                         break; // still being written
                     }
                     self.offset += n as u64;
+                    if self.skip_partial {
+                        self.skip_partial = false;
+                        continue;
+                    }
                     let text = String::from_utf8_lossy(&line);
                     match self.kind {
                         TranscriptKind::Claude => out.extend(mentions_in_line(&text)),
                         TranscriptKind::Agy => out.extend(mentions_in_agy_line(&text, &self.cwd)),
+                        TranscriptKind::Codex => {
+                            out.extend(mentions_in_codex_line(&text, &self.cwd))
+                        }
                     }
                 }
             }
@@ -716,6 +800,31 @@ impl ImageRegistry {
         let tail = match pane.tail.take() {
             Some(t) => t,
             None => TranscriptTail::new_agy(path, cwd.to_string()),
+        };
+        Some(ScanJob {
+            pane_id: pane_id.to_string(),
+            session_id: key,
+            tail,
+        })
+    }
+
+    /// Starts a scan of a Codex CLI session transcript.
+    pub fn begin_codex_scan(
+        &mut self,
+        pane_id: &str,
+        conversation_id: &str,
+        path: PathBuf,
+        cwd: &str,
+    ) -> Option<ScanJob> {
+        let key = format!("codex:{conversation_id}");
+        let pane = self.panes.entry(pane_id.to_string()).or_default();
+        if pane.session_id.as_deref() != Some(key.as_str()) {
+            pane.session_id = Some(key.clone());
+            pane.tail = None;
+        }
+        let tail = match pane.tail.take() {
+            Some(t) => t,
+            None => TranscriptTail::new_codex(path, cwd.to_string()),
         };
         Some(ScanJob {
             pane_id: pane_id.to_string(),
@@ -1204,5 +1313,21 @@ mod tests {
         assert_eq!(c, vec![r"out\a.png", r"C:\w\shot 1.png", r"C:\w\my shot.png"]);
         assert_eq!(m[0].cwd, r"C:\w");
         assert_eq!(m[0].at, parse_iso_ms("2026-12-11T15:46:27Z").unwrap());
+    }
+
+    #[test]
+    fn codex_transcript_mentions_only_assistant_messages_and_dot_relative_paths() {
+        let user = r#"{"timestamp":"2026-12-16T04:01:34.521Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"see .logs/user.png"}]}}"#;
+        assert!(mentions_in_codex_line(user, r"C:\w").is_empty());
+
+        let tool_out = r#"{"timestamp":"2026-12-16T04:01:35.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"C:\\w\\ls.png"}]}}"#;
+        assert!(mentions_in_codex_line(tool_out, r"C:\w").is_empty());
+
+        let reply = r#"{"timestamp":"2026-12-16T04:01:36.500Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"出力を確認しました (.logs/snow/scroll/ball06/Ball.png)"}]}}"#;
+        let m = mentions_in_codex_line(reply, r"C:\w");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].candidate, ".logs/snow/scroll/ball06/Ball.png");
+        assert_eq!(m[0].cwd, r"C:\w");
+        assert_eq!(m[0].at, parse_iso_ms("2026-12-16T04:01:36.500Z").unwrap());
     }
 }

@@ -814,6 +814,84 @@ fn latest_agy_conversation_in(
     best.map(|(_, id, path)| (id, path))
 }
 
+fn codex_sessions_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("CODEX_HOME") {
+        return Some(PathBuf::from(d).join("sessions"));
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| Path::new(&h).join(".codex").join("sessions"))
+}
+
+/// Reads the `session_meta` header of a Codex `.jsonl` transcript, returning
+/// `(session_id, cwd)` for non-subagent sessions.
+fn codex_session_meta(path: &Path) -> Option<(String, String)> {
+    let f = std::fs::File::open(path).ok()?;
+    let mut r = BufReader::new(f);
+    let mut line = String::new();
+    for _ in 0..8 {
+        line.clear();
+        if r.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        if !line.contains("\"session_meta\"") {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&line).ok()?;
+        let p = &v["payload"];
+        if p.get("source").and_then(|s| s.get("subagent")).is_some() {
+            return None;
+        }
+        let id = p.get("id").and_then(|x| x.as_str())?.to_string();
+        let cwd = strip_verbatim(p.get("cwd").and_then(|x| x.as_str())?);
+        if !id.is_empty() && !cwd.is_empty() {
+            return Some((id, cwd));
+        }
+    }
+    None
+}
+
+fn collect_codex_jsonl(dir: &Path, out: &mut Vec<(i64, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            collect_codex_jsonl(&path, out);
+        } else if ft.is_file() && path.extension().is_some_and(|x| x == "jsonl") {
+            let mtime = e.metadata().map(|m| mtime_ms(&m)).unwrap_or(0);
+            out.push((mtime, path));
+        }
+    }
+}
+
+/// The most recently modified Codex CLI `.jsonl` transcript for `cwd`
+/// (excluding subagent threads).
+pub fn latest_codex_conversation(cwd: &str) -> Option<(String, PathBuf)> {
+    latest_codex_conversation_in(&codex_sessions_dir()?, cwd)
+}
+
+fn latest_codex_conversation_in(sessions_dir: &Path, cwd: &str) -> Option<(String, PathBuf)> {
+    let target = normalize_folder(cwd);
+    if target.is_empty() || !sessions_dir.is_dir() {
+        return None;
+    }
+    let mut files = Vec::new();
+    collect_codex_jsonl(sessions_dir, &mut files);
+    files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in files {
+        let Some((id, file_cwd)) = codex_session_meta(&path) else {
+            continue;
+        };
+        if normalize_folder(&file_cwd) == target {
+            return Some((id, path));
+        }
+    }
+    None
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1007,6 +1085,49 @@ mod tests {
         let found = latest_agy_conversation_in(&db_path, &brain, r"G:\workspace\alpha").unwrap();
         assert_eq!(found, ("conv-new".to_string(), new_path));
         assert!(latest_agy_conversation_in(&db_path, &brain, r"G:\workspace\none").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_latest_codex_conversation_for_cwd() {
+        let root = tmp("codex-latest");
+        let day = root.join("2026").join("12").join("16");
+        std::fs::create_dir_all(&day).unwrap();
+
+        let old = day.join("rollout-old.jsonl");
+        std::fs::write(
+            &old,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c-old\",\"cwd\":\"\\\\\\\\?\\\\G:\\\\workspace\\\\alpha\"}}\n",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let newer = day.join("rollout-new.jsonl");
+        std::fs::write(
+            &newer,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c-new\",\"cwd\":\"G:/workspace/alpha/\"}}\n",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Subagent thread must be skipped even if newer.
+        let sub = day.join("rollout-sub.jsonl");
+        std::fs::write(
+            &sub,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c-sub\",\"cwd\":\"G:\\\\workspace\\\\alpha\",\"source\":{\"subagent\":{}}}}\n",
+        )
+        .unwrap();
+
+        let other = day.join("rollout-other.jsonl");
+        std::fs::write(
+            &other,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c-other\",\"cwd\":\"G:\\\\workspace\\\\beta\"}}\n",
+        )
+        .unwrap();
+
+        let found = latest_codex_conversation_in(&root, r"g:\workspace\alpha").unwrap();
+        assert_eq!(found, ("c-new".to_string(), newer));
+        assert!(latest_codex_conversation_in(&root, r"G:\workspace\none").is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
