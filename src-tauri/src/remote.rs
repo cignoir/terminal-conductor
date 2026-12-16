@@ -588,8 +588,8 @@ impl Remote {
 
     // ---- the AI in a pane ----
 
-    /// The AI CLI running in the pane right now ("claude" or "agy"), found
-    /// among the processes below the pane's shell.
+    /// The AI CLI running in the pane right now ("claude", "agy" or "codex"),
+    /// found among the processes below the pane's shell.
     fn ai_in_pane(&self, app: &AppHandle, pane_id: &str) -> Option<&'static str> {
         let state = app.try_state::<AppState>()?;
         let pid = state.pty.pid(pane_id)?;
@@ -597,6 +597,9 @@ impl Remote {
         let has = |n: &str| names.iter().any(|x| x == n);
         if has("agy.exe") {
             return Some("agy");
+        }
+        if has("codex.exe") {
+            return Some("codex");
         }
         let claude_name = state
             .launcher
@@ -1129,14 +1132,15 @@ fn decode_b64(s: &str) -> Option<String> {
 /// Effective status for `ai` running in a pane.
 ///
 /// Unlike Claude Code (which fires a SessionStart hook on launch), Antigravity
-/// CLI only emits OSC 7501 once a turn starts. When `agy.exe` is already
-/// running in the pane before any OSC 7501 from it has arrived (or right after
-/// switching a pane from Claude Code to agy), treat it as `idle`. Once agy
-/// reports a status (including `needs_permission` or `exited`), honour it.
+/// CLI and Codex CLI only emit OSC 7501 once a turn starts. When `agy.exe` or
+/// `codex.exe` is already running in the pane before any OSC 7501 from it has
+/// arrived (or right after switching a pane from another agent), treat it as
+/// `idle`. Once it reports a status (including `needs_permission` or `exited`),
+/// honour it.
 fn effective_status<'a>(st: &'a PaneStatus, ai: &str) -> Option<&'a str> {
     if st.agent.as_deref() == Some(ai) {
         st.status.as_deref()
-    } else if ai == "agy" {
+    } else if matches!(ai, "agy" | "codex") {
         Some("idle")
     } else {
         None
@@ -1181,12 +1185,13 @@ mod tests {
     }
 
     #[test]
-    fn agy_defaults_to_idle_before_first_osc7501() {
+    fn osc7501_agents_default_to_idle_before_first_status() {
         let empty = PaneStatus::default();
         assert_eq!(effective_status(&empty, "agy"), Some("idle"));
+        assert_eq!(effective_status(&empty, "codex"), Some("idle"));
         assert_eq!(effective_status(&empty, "claude"), None);
 
-        // Switching a pane from Claude Code to agy before agy's first turn.
+        // Switching a pane from Claude Code to agy or codex before its first turn.
         let prev_claude = PaneStatus {
             agent: Some("claude".into()),
             status: Some("idle".into()),
@@ -1194,20 +1199,23 @@ mod tests {
             updated_at: 1,
         };
         assert_eq!(effective_status(&prev_claude, "agy"), Some("idle"));
+        assert_eq!(effective_status(&prev_claude, "codex"), Some("idle"));
 
-        // Once agy reports blocked or exited, honour it strictly.
-        let blocked = PaneStatus {
-            agent: Some("agy".into()),
-            status: Some("needs_permission".into()),
-            ..Default::default()
-        };
-        assert_eq!(effective_status(&blocked, "agy"), Some("needs_permission"));
+        // Once agy or codex reports blocked or exited, honour it strictly.
+        for agent in ["agy", "codex"] {
+            let blocked = PaneStatus {
+                agent: Some(agent.into()),
+                status: Some("needs_permission".into()),
+                ..Default::default()
+            };
+            assert_eq!(effective_status(&blocked, agent), Some("needs_permission"));
 
-        let exited = PaneStatus {
-            agent: Some("agy".into()),
-            status: Some("exited".into()),
-            ..Default::default()
-        };
-        assert_eq!(effective_status(&exited, "agy"), Some("exited"));
+            let exited = PaneStatus {
+                agent: Some(agent.into()),
+                status: Some("exited".into()),
+                ..Default::default()
+            };
+            assert_eq!(effective_status(&exited, agent), Some("exited"));
+        }
     }
 }
