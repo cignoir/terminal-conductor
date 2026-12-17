@@ -28,6 +28,10 @@ const MAX_BODY: usize = 64 * 1024;
 /// Pause between typed text and the Enter that sends it, so the AI CLI
 /// doesn't take both as one paste.
 const ENTER_DELAY: Duration = Duration::from_millis(150);
+/// Codex CLI's TUI has a longer paste-burst window on Windows ConPTY, so wait
+/// longer before sending Enter after text.
+const CODEX_ENTER_DELAY: Duration = Duration::from_millis(500);
+const MAX_ENTER_DELAY: Duration = Duration::from_millis(1500);
 const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_MESSAGE_CHARS: usize = 16 * 1024;
 
@@ -982,7 +986,8 @@ impl Remote {
     }
 
     /// Checks everything that must hold right before bytes go to the pane.
-    fn may_write(&self, app: &AppHandle, pane: &str, lease: &str) -> Result<(), (u16, Value)> {
+    /// Returns the running AI name ("claude", "agy" or "codex").
+    fn may_write(&self, app: &AppHandle, pane: &str, lease: &str) -> Result<&'static str, (u16, Value)> {
         if !self.allowed(pane) {
             return Err((403, json!({"error": "pane_not_allowed"})));
         }
@@ -994,6 +999,7 @@ impl Remote {
             return Err((409, json!({"error": "ai_not_running"})));
         };
         self.status_allows(pane, ai)
+            .map(|()| ai)
             .map_err(|e| (409, json!({"error": e})))
     }
 
@@ -1043,7 +1049,7 @@ impl Remote {
                 Err(e) => return Err(bad(e)),
             }
         }
-        self.may_write(app, pane, lease)?;
+        let ai = self.may_write(app, pane, lease)?;
         let Some(state) = app.try_state::<AppState>() else {
             return Err((503, json!({"error": "not_ready"})));
         };
@@ -1053,14 +1059,21 @@ impl Remote {
                 .write(pane, b)
                 .map_err(|e| (500, json!({"error": e})))
         };
-        if let Some(t) = text.filter(|t| !t.is_empty()) {
-            write(&text_bytes(t))?;
-        }
+        let sent_len = if let Some(t) = text.filter(|t| !t.is_empty()) {
+            let bytes = text_bytes(t);
+            write(&bytes)?;
+            bytes.len()
+        } else {
+            0
+        };
         if enter {
-            std::thread::sleep(ENTER_DELAY);
-            // The user may have taken the pane back, or the AI may have
-            // changed state, during the pause.
-            self.may_write(app, pane, lease)?;
+            let delay = enter_delay(ai, sent_len);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+                // The user may have taken the pane back, or the AI may have
+                // changed state, during the pause.
+                self.may_write(app, pane, lease)?;
+            }
             write(b"\r")?;
         }
         for k in &key_data {
@@ -1147,6 +1160,21 @@ fn effective_status<'a>(st: &'a PaneStatus, ai: &str) -> Option<&'a str> {
     }
 }
 
+/// How long to wait between writing `sent_len` bytes of text and sending the
+/// trailing Enter (`\r`), so the AI CLI doesn't absorb Enter into the paste.
+fn enter_delay(ai: &str, sent_len: usize) -> Duration {
+    if sent_len == 0 {
+        return Duration::ZERO;
+    }
+    let base = if ai == "codex" {
+        CODEX_ENTER_DELAY
+    } else {
+        ENTER_DELAY
+    };
+    let extra = Duration::from_millis((sent_len / 512) as u64 * 50);
+    (base + extra).min(MAX_ENTER_DELAY)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1217,5 +1245,14 @@ mod tests {
             };
             assert_eq!(effective_status(&exited, agent), Some("exited"));
         }
+    }
+
+    #[test]
+    fn enter_delay_scales_for_codex_and_long_text() {
+        assert_eq!(enter_delay("codex", 0), Duration::ZERO);
+        assert_eq!(enter_delay("claude", 200), ENTER_DELAY);
+        assert_eq!(enter_delay("codex", 200), CODEX_ENTER_DELAY);
+        assert_eq!(enter_delay("codex", 1024), CODEX_ENTER_DELAY + Duration::from_millis(100));
+        assert_eq!(enter_delay("codex", 100_000), MAX_ENTER_DELAY);
     }
 }

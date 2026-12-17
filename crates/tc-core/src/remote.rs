@@ -346,10 +346,16 @@ pub fn check_text(text: &str) -> Result<(), InputError> {
     Ok(())
 }
 
-/// The bytes that type `text`. Text with line breaks goes in as one
-/// bracketed paste, so the breaks don't submit it line by line.
+/// Threshold above which even single-line text is wrapped in bracketed paste,
+/// so fast bursts over ConPTY don't trip TUI paste-burst detectors (e.g. Codex)
+/// while short answers like "y" or "1" stay plain bytes.
+const BRACKET_PASTE_MIN_BYTES: usize = 32;
+
+/// The bytes that type `text`. Multi-line or long text goes in as one
+/// bracketed paste, so the breaks don't submit it line by line and bursts
+/// aren't misread as unbracketed pastes.
 pub fn text_bytes(text: &str) -> Vec<u8> {
-    if text.contains('\n') {
+    if text.contains('\n') || text.len() > BRACKET_PASTE_MIN_BYTES {
         let body = text.replace("\r\n", "\n").replace('\n', "\r");
         format!("\x1b[200~{body}\x1b[201~").into_bytes()
     } else {
@@ -722,6 +728,8 @@ mod tests {
     fn text_and_key_bytes() {
         assert_eq!(text_bytes("hello"), b"hello");
         assert_eq!(text_bytes("a\nb"), b"\x1b[200~a\rb\x1b[201~");
+        let long = "a".repeat(BRACKET_PASTE_MIN_BYTES + 1);
+        assert_eq!(text_bytes(&long), format!("\x1b[200~{long}\x1b[201~").into_bytes());
         assert_eq!(key_bytes("Esc").unwrap(), b"\x1b");
         assert_eq!(key_bytes("enter").unwrap(), b"\r");
         assert_eq!(key_bytes("ctrl+c"), Err(InputError::UnknownKey));
