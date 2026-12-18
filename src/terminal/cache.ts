@@ -40,6 +40,15 @@ export const THEME: ITheme = {
   brightWhite: "#eef0f4",
 };
 
+/** Formats dropped or copied file paths for pasting into a CLI prompt. */
+export function formatPathsForPaste(paths: string[]): string {
+  return (
+    paths
+      .map((p) => (/[\s"]/u.test(p) ? `"${p.replace(/"/g, '\\"')}"` : p))
+      .join(" ") + " "
+  );
+}
+
 /** Keys the app handles itself instead of sending to the shell. */
 export function isAppShortcut(e: KeyboardEvent): boolean {
   if (e.ctrlKey && !e.altKey && (e.key === "Tab" || e.key === "k" || e.key === "K"))
@@ -179,8 +188,23 @@ class TermEntry {
   }
 
   private async pasteFromClipboard() {
+    const files = await api.clipboardFiles().catch(() => [] as string[]);
+    if (files.length > 0) {
+      this.pasteFiles(files);
+      return;
+    }
     const text = await readText().catch(() => "");
     if (text) this.term.paste(text.replace(/\r?\n/g, "\r"));
+    this.term.focus();
+  }
+
+  pasteFiles(paths: string[]) {
+    if (paths.length === 0) return;
+    if (remoteHolds(this.paneId)) {
+      this.warnLocked();
+      return;
+    }
+    this.term.paste(formatPathsForPaste(paths));
     this.term.focus();
   }
 
@@ -347,6 +371,10 @@ export function focusTerminal(paneId: string) {
 
 export function blurTerminal(paneId: string) {
   entries.get(paneId)?.term.blur();
+}
+
+export function pasteFilesToTerminal(paneId: string, paths: string[]) {
+  entries.get(paneId)?.pasteFiles(paths);
 }
 
 /**

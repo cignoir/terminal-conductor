@@ -880,6 +880,11 @@ fn path_exists(path: String) -> bool {
     std::path::Path::new(&path).is_dir()
 }
 
+#[tauri::command]
+fn clipboard_files() -> Vec<String> {
+    tc_core::clipboard_files()
+}
+
 fn on_hook(
     app: &AppHandle,
     sessions: &Arc<Mutex<SessionStore>>,
@@ -1196,6 +1201,7 @@ pub fn run() {
             scan_projects,
             generate_summary,
             path_exists,
+            clipboard_files,
             images_list,
             images_remove,
             images_clear,

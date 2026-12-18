@@ -22,7 +22,7 @@ import { paneCwd, setNotifier, useStore } from "./store";
 import { startUpdater } from "./updater";
 import { parseOsc7501 } from "./terminal/osc7501";
 import { resolveLang, t as translateNow, useT } from "./i18n";
-import { focusTerminal, redrawTerminal, screenTextOf } from "./terminal/cache";
+import { focusTerminal, pasteFilesToTerminal, redrawTerminal, screenTextOf } from "./terminal/cache";
 import { refreshRemote, remoteApi } from "./remote";
 import { type ImageItem, type StatusUpdate, paneId } from "./types";
 
@@ -117,6 +117,33 @@ export default function App() {
       listen<{ paneId: string; items: ImageItem[] }>("images-changed", (e) =>
         useStore.getState().setImages(e.payload.paneId, e.payload.items),
       ),
+    );
+    let dropTarget: HTMLElement | null = null;
+    const setDropTarget = (el: HTMLElement | null) => {
+      if (dropTarget === el) return;
+      dropTarget?.classList.remove("pane--drop");
+      dropTarget = el;
+      dropTarget?.classList.add("pane--drop");
+    };
+    const paneAt = (pos: { x: number; y: number }): HTMLElement | null => {
+      const dpr = window.devicePixelRatio || 1;
+      const el = document.elementFromPoint(pos.x / dpr, pos.y / dpr);
+      return el?.closest<HTMLElement>("[data-pane-id]") ?? null;
+    };
+    unsubs.push(
+      getCurrentWindow().onDragDropEvent((e) => {
+        const p = e.payload;
+        if (p.type === "enter" || p.type === "over") {
+          setDropTarget(paneAt(p.position));
+        } else if (p.type === "drop") {
+          const target = paneAt(p.position);
+          setDropTarget(null);
+          const pid = target?.dataset.paneId;
+          if (pid && p.paths.length > 0) pasteFilesToTerminal(pid, p.paths);
+        } else {
+          setDropTarget(null);
+        }
+      }),
     );
     unsubs.push(listen("remote-changed", () => void refreshRemote()));
     unsubs.push(

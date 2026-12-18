@@ -116,17 +116,19 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
     entry.mount(host);
     void start();
 
-    let frame = 0;
+    let timer = 0;
     const ro = new ResizeObserver(() => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => entry.fitNow());
+      window.clearTimeout(timer);
+      // Debounce PTY resizes during window/splitter drags so inline TUIs
+      // (such as Codex CLI) don't flood scrollback with redraws per frame.
+      timer = window.setTimeout(() => entry.fitNow(), 180);
     });
     ro.observe(host);
     const onFocusIn = () => onFocus();
     entry.term.textarea?.addEventListener("focus", onFocusIn);
     return () => {
       ro.disconnect();
-      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
       entry.term.textarea?.removeEventListener("focus", onFocusIn);
       entry.unmount();
     };
@@ -171,7 +173,10 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
     !!offer && (!!offer.sessionId || offer.canContinue) && !claudeRunning && alive !== false;
 
   return (
-    <div className={`pane ${focused ? "pane--focused" : ""} ${blocked ? "pane--remote" : ""}`}>
+    <div
+      className={`pane ${focused ? "pane--focused" : ""} ${blocked ? "pane--remote" : ""}`}
+      data-pane-id={id}
+    >
       {blocked && (
         <div
           className="pane__overlay"

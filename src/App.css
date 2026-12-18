@@ -495,6 +495,11 @@ select {
   opacity: 0.6;
 }
 
+.pane--drop {
+  outline: 2px dashed var(--accent);
+  outline-offset: -3px;
+}
+
 .pane__host {
   flex: 1;
   min-height: 0;
