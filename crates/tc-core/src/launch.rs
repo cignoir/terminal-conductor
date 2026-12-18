@@ -345,8 +345,46 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         mgr.kill_all();
-        let text = String::from_utf8_lossy(&out.lock().unwrap()).to_string();
+        let text = strip_vt(&String::from_utf8_lossy(&out.lock().unwrap()));
         text
+    }
+
+    /// Removes OSC and CSI escape sequences that ConPTY can interleave into
+    /// command output (e.g. window-title updates mid-line).
+    #[cfg(windows)]
+    fn strip_vt(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut it = s.chars().peekable();
+        while let Some(c) = it.next() {
+            if c != '\x1b' {
+                out.push(c);
+                continue;
+            }
+            match it.peek().copied() {
+                Some(']') => {
+                    it.next();
+                    while let Some(ch) = it.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && it.peek() == Some(&'\\') {
+                            it.next();
+                            break;
+                        }
+                    }
+                }
+                Some('[') => {
+                    it.next();
+                    for ch in it.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     fn awkward_launcher(tag: &str) -> Launcher {

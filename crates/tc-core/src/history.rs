@@ -880,7 +880,7 @@ fn latest_codex_conversation_in(sessions_dir: &Path, cwd: &str) -> Option<(Strin
     }
     let mut files = Vec::new();
     collect_codex_jsonl(sessions_dir, &mut files);
-    files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    files.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
     for (_, path) in files {
         let Some((id, file_cwd)) = codex_session_meta(&path) else {
             continue;
