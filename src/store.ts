@@ -93,6 +93,8 @@ type Actions = {
   addProjects: (items: Partial<Project>[]) => string[];
   updateProject: (id: string, patch: Partial<Project>) => void;
   removeProject: (id: string) => void;
+  toggleGroupByTag: () => void;
+  toggleGroupCollapsed: (group: string) => void;
   openProject: (id: string) => void;
   closeProject: (id: string) => void;
   activate: (id: string) => void;
@@ -309,7 +311,7 @@ export const useStore = create<Store>((set, get) => ({
       ? ws.openProjectIds
       : [...ws.openProjectIds, id];
     set((s) => ({
-      workspace: { openProjectIds: open, activeProjectId: id },
+      workspace: { ...s.workspace, openProjectIds: open, activeProjectId: id },
       unread: { ...s.unread, [id]: false },
     }));
   },
@@ -325,9 +327,21 @@ export const useStore = create<Store>((set, get) => ({
         const idx = s.workspace.openProjectIds.indexOf(id);
         active = open[Math.min(idx, open.length - 1)];
       }
-      return { workspace: { openProjectIds: open, activeProjectId: active } };
+      return { workspace: { ...s.workspace, openProjectIds: open, activeProjectId: active } };
     });
   },
+
+  toggleGroupByTag: () =>
+    set((s) => ({
+      workspace: { ...s.workspace, groupByTag: !s.workspace.groupByTag },
+    })),
+
+  toggleGroupCollapsed: (group) =>
+    set((s) => {
+      const cur = s.workspace.collapsedGroups ?? [];
+      const next = cur.includes(group) ? cur.filter((g) => g !== group) : [...cur, group];
+      return { workspace: { ...s.workspace, collapsedGroups: next } };
+    }),
 
   activate: (id) => get().openProject(id),
 

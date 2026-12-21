@@ -308,6 +308,30 @@ pub fn find_transcript(session_id: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Last modification time (Unix millis) of the pane's saved Claude transcript,
+/// or of the newest Claude transcript in `cwd`.
+pub fn latest_claude_mtime(session_id: Option<&str>, cwd: &str) -> Option<i64> {
+    let mtime = |p: &Path| -> Option<i64> {
+        let t = std::fs::metadata(p).ok()?.modified().ok()?;
+        let ms = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+        Some(ms as i64)
+    };
+    if let Some(id) = session_id {
+        if let Some(p) = find_transcript(id) {
+            return mtime(&p);
+        }
+    }
+    let dir = claude_config_dir()?
+        .join("projects")
+        .join(claude_project_dir_name(cwd));
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| mtime(&e.path()))
+        .max()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

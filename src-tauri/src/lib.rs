@@ -446,11 +446,24 @@ fn claude_launch(
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ResumeOption {
+    /// "claude", "codex" or "agy".
+    agent: &'static str,
+    /// Conversation id to resume; None means Claude `--continue`.
+    id: Option<String>,
+    /// Unix millis of the conversation's last activity (used for ordering).
+    updated: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ResumeInfo {
-    /// The pane's saved conversation, if it can be resumed.
+    /// The pane's saved Claude conversation, if it can be resumed.
     session_id: Option<String>,
     /// Claude Code has conversations for this folder (so --continue works).
     can_continue: bool,
+    /// Resumable conversations across Claude, Codex and Antigravity, newest first.
+    options: Vec<ResumeOption>,
 }
 
 /// What a pane could resume, for offering a button instead of auto-starting.
@@ -463,9 +476,37 @@ fn claude_resume_info(state: State<'_, AppState>, pane_id: String, cwd: String) 
         .get(&pane_id)
         .and_then(|e| e.session_id.clone())
         .filter(|id| transcript_exists(id));
+    let can_continue = folder_has_transcripts(&cwd);
+
+    let mut options = Vec::new();
+    if session_id.is_some() || can_continue {
+        let updated = tc_core::launch::latest_claude_mtime(session_id.as_deref(), &cwd).unwrap_or(0);
+        options.push(ResumeOption {
+            agent: "claude",
+            id: session_id.clone(),
+            updated,
+        });
+    }
+    if let Some((id, updated)) = tc_core::history::latest_agy_conversation_info(&cwd) {
+        options.push(ResumeOption {
+            agent: "agy",
+            id: Some(id),
+            updated,
+        });
+    }
+    if let Some((id, updated)) = tc_core::history::latest_codex_conversation_info(&cwd) {
+        options.push(ResumeOption {
+            agent: "codex",
+            id: Some(id),
+            updated,
+        });
+    }
+    options.sort_unstable_by_key(|o| std::cmp::Reverse(o.updated));
+
     ResumeInfo {
         session_id,
-        can_continue: folder_has_transcripts(&cwd),
+        can_continue,
+        options,
     }
 }
 

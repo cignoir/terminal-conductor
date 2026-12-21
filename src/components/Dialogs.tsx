@@ -58,7 +58,8 @@ const SHELLS: { value: ShellName | ""; label: MessageKey }[] = [
 
 export function ProjectDialog({ projectId }: { projectId?: string }) {
   const t = useT();
-  const existing = useStore((s) => s.projects.find((p) => p.id === projectId));
+  const projects = useStore((s) => s.projects);
+  const existing = projects.find((p) => p.id === projectId);
   const set = useStore((s) => s.set);
   const addProjects = useStore((s) => s.addProjects);
   const updateProject = useStore((s) => s.updateProject);
@@ -181,6 +182,34 @@ export function ProjectDialog({ projectId }: { projectId?: string }) {
       </Field>
       <Field label={t("dialog.tags")} hint={t("dialog.tagsHint")}>
         <input value={tags} onChange={(e) => setTags(e.target.value)} placeholder={t("dialog.tagsPlaceholder")} />
+        {(() => {
+          const all = [...new Set(projects.flatMap((p) => p.tags))].sort((a, b) =>
+            a.localeCompare(b, "ja"),
+          );
+          if (all.length === 0) return null;
+          const cur = tags
+            .split(/[,、]/)
+            .map((x) => x.trim())
+            .filter(Boolean);
+          const toggle = (tag: string) => {
+            const next = cur.includes(tag) ? cur.filter((x) => x !== tag) : [...cur, tag];
+            setTags(next.join(", "));
+          };
+          return (
+            <div className="tag-picks">
+              {all.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`tag-chip ${cur.includes(tag) ? "tag-chip--on" : ""}`}
+                  onClick={() => toggle(tag)}
+                >
+                  {tag}
+                </button>
+              ))}
+            </div>
+          );
+        })()}
       </Field>
       <Field label={t("dialog.color")}>
         <div className="swatches">

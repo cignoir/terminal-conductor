@@ -36,6 +36,10 @@ export type Project = {
 export type Workspace = {
   openProjectIds: string[];
   activeProjectId?: string;
+  /** Group sidebar projects by their first tag/label. */
+  groupByTag?: boolean;
+  /** Group names collapsed in the sidebar when `groupByTag` is on. */
+  collapsedGroups?: string[];
 };
 
 export type Settings = {
@@ -98,9 +102,19 @@ export type GitInfo = {
 /** How Claude Code is started in a pane (see LaunchMode in lib.rs). */
 export type LaunchMode = "resume" | "resumeOrContinue" | "continue" | "new";
 
-export type ResumeInfo = { sessionId: string | null; canContinue: boolean };
-
 export type Agent = "claude" | "codex" | "agy";
+
+export type ResumeOption = {
+  agent: Agent;
+  id: string | null;
+  updated: number;
+};
+
+export type ResumeInfo = {
+  sessionId: string | null;
+  canContinue: boolean;
+  options: ResumeOption[];
+};
 
 export type HistoryHit = {
   agent: Agent;

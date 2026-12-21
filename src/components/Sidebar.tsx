@@ -8,7 +8,17 @@ import { useT } from "../i18n";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { openContextMenu } from "./ContextMenu";
 import { updateNeedsAttention, useUpdater } from "../updater";
-import { ChevronDown, ChevronUp, FolderInput, Plus, Settings, TextSearch, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  FolderInput,
+  Layers,
+  Plus,
+  Settings,
+  TextSearch,
+  X,
+} from "lucide-react";
 import { IconButton } from "./IconButton";
 
 export function Sidebar() {
@@ -16,17 +26,28 @@ export function Sidebar() {
   const projects = useStore((s) => s.projects);
   const workspace = useStore((s) => s.workspace);
   const set = useStore((s) => s.set);
+  const toggleGroupByTag = useStore((s) => s.toggleGroupByTag);
+  const toggleGroupCollapsed = useStore((s) => s.toggleGroupCollapsed);
   const [filter, setFilter] = useState("");
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const updateBadge = useUpdater((s) => updateNeedsAttention(s.phase));
 
   const byId = useMemo(
     () => new Map(projects.map((p) => [p.id, p])),
     [projects],
   );
+  const allTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of projects) for (const tag of p.tags) set.add(tag);
+    return [...set].sort((a, b) => a.localeCompare(b, "ja"));
+  }, [projects]);
+  const activeTag = selectedTag && allTags.includes(selectedTag) ? selectedTag : null;
   const openSet = new Set(workspace.openProjectIds);
+  const openIndex = new Map(workspace.openProjectIds.map((id, i) => [id, i]));
   const match = (p: Project) =>
-    !filter ||
-    matchScore(filter, [p.name, p.description, p.tags.join(" "), p.path, p.summary?.text ?? ""]) >= 0;
+    (!activeTag || p.tags.includes(activeTag)) &&
+    (!filter ||
+      matchScore(filter, [p.name, p.description, p.tags.join(" "), p.path, p.summary?.text ?? ""]) >= 0);
 
   const open = workspace.openProjectIds
     .map((id) => byId.get(id))
@@ -34,6 +55,24 @@ export function Sidebar() {
   const closed = projects
     .filter((p) => !openSet.has(p.id) && match(p))
     .sort((a, b) => a.name.localeCompare(b.name, "ja"));
+
+  const groupByTag = !!workspace.groupByTag;
+  const collapsed = new Set(workspace.collapsedGroups ?? []);
+  const groups = useMemo(() => {
+    if (!groupByTag) return [];
+    const map = new Map<string, Project[]>();
+    for (const p of [...open, ...closed]) {
+      const key = p.tags[0] ?? "";
+      const list = map.get(key);
+      if (list) list.push(p);
+      else map.set(key, [p]);
+    }
+    return [...map.entries()].sort(([a], [b]) => {
+      if (!a) return 1;
+      if (!b) return -1;
+      return a.localeCompare(b, "ja");
+    });
+  }, [groupByTag, open, closed]);
 
   return (
     <aside className="sidebar">
@@ -55,16 +94,77 @@ export function Sidebar() {
           placeholder={t("sidebar.filter")}
           spellCheck={false}
         />
+        <IconButton
+          icon={Layers}
+          label={t("sidebar.groupByTag")}
+          active={groupByTag}
+          onClick={toggleGroupByTag}
+        />
       </div>
+      {allTags.length > 0 && (
+        <div className="sidebar__tags" role="tablist" aria-label={t("dialog.tags")}>
+          <button
+            type="button"
+            className={`tag-chip ${!activeTag ? "tag-chip--on" : ""}`}
+            onClick={() => setSelectedTag(null)}
+          >
+            {t("sidebar.allTags")}
+          </button>
+          {allTags.map((tag) => (
+            <button
+              key={tag}
+              type="button"
+              className={`tag-chip ${activeTag === tag ? "tag-chip--on" : ""}`}
+              onClick={() => setSelectedTag(activeTag === tag ? null : tag)}
+            >
+              {tag}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="sidebar__list">
-        {open.length > 0 && <h3 className="sidebar__heading">{t("sidebar.open")}</h3>}
-        {open.map((p, i) => (
-          <ProjectRow key={p.id} project={p} open index={i} />
-        ))}
-        {closed.length > 0 && <h3 className="sidebar__heading">{t("sidebar.others")}</h3>}
-        {closed.map((p) => (
-          <ProjectRow key={p.id} project={p} open={false} />
-        ))}
+        {groupByTag ? (
+          groups.map(([key, items]) => {
+            const isCollapsed = collapsed.has(key);
+            return (
+              <div key={key || "__ungrouped"} className="sidebar__group">
+                <button
+                  type="button"
+                  className="sidebar__group-head"
+                  onClick={() => toggleGroupCollapsed(key)}
+                  aria-expanded={!isCollapsed}
+                >
+                  {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                  <span className="sidebar__group-name">
+                    {key || t("sidebar.ungrouped")}
+                  </span>
+                  <span className="sidebar__group-count">{items.length}</span>
+                </button>
+                {!isCollapsed &&
+                  items.map((p) => (
+                    <ProjectRow
+                      key={p.id}
+                      project={p}
+                      open={openSet.has(p.id)}
+                      index={openIndex.get(p.id)}
+                      hideGroupTag={key}
+                    />
+                  ))}
+              </div>
+            );
+          })
+        ) : (
+          <>
+            {open.length > 0 && <h3 className="sidebar__heading">{t("sidebar.open")}</h3>}
+            {open.map((p, i) => (
+              <ProjectRow key={p.id} project={p} open index={i} />
+            ))}
+            {closed.length > 0 && <h3 className="sidebar__heading">{t("sidebar.others")}</h3>}
+            {closed.map((p) => (
+              <ProjectRow key={p.id} project={p} open={false} />
+            ))}
+          </>
+        )}
         {projects.length === 0 && (
           <p className="sidebar__empty">
             {t("sidebar.empty")}
@@ -93,10 +193,12 @@ function ProjectRow({
   project,
   open,
   index,
+  hideGroupTag,
 }: {
   project: Project;
   open: boolean;
   index?: number;
+  hideGroupTag?: string;
 }) {
   const t = useT();
   const active = useStore((s) => s.workspace.activeProjectId === project.id);
@@ -122,6 +224,9 @@ function ProjectRow({
     ]);
 
   const sub = project.description || firstLine(message) || project.path;
+  const visibleTags = hideGroupTag
+    ? project.tags.filter((tag) => tag !== hideGroupTag)
+    : project.tags;
 
   return (
     <div
@@ -143,6 +248,15 @@ function ProjectRow({
           <span className="row__time">{relativeTime(activity, t)}</span>
         </div>
         <div className="row__sub">{sub}</div>
+        {visibleTags.length > 0 && (
+          <div className="row__tags">
+            {visibleTags.map((tag) => (
+              <span key={tag} className="row__tag">
+                {tag}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
       {open && (
         <div className="row__tools" onClick={(e) => e.stopPropagation()}>

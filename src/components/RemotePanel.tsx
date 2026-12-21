@@ -34,12 +34,22 @@ export function RemotePanel() {
     text: listenText(remote, t),
   };
 
-  const panes = projects.flatMap((p) =>
-    ROLES.map((role) => ({ project: p, role, id: paneId(p.id, role) })).filter((x) => alive[x.id]),
-  );
+  const activeProjects = projects
+    .map((p) => {
+      const ids = ROLES.map((role) => paneId(p.id, role));
+      const aliveIds = ids.filter((id) => alive[id]);
+      return { project: p, ids, aliveIds };
+    })
+    .filter((x) => x.aliveIds.length > 0);
   const projectName = (pid: string) =>
     projects.find((p) => pid.startsWith(`${p.id}:`))?.name ?? pid;
   const last = remote.lastAction;
+
+  const setProjectAllowed = async (ids: string[], allowed: boolean) => {
+    for (const id of ids) {
+      await remoteApi.setPaneAllowed(id, allowed);
+    }
+  };
 
   return (
     <div className="remote">
@@ -58,44 +68,62 @@ export function RemotePanel() {
 
       <section className="remote__section">
         <h3>{t("remote.panes")}</h3>
-        {panes.length === 0 ? (
+        {activeProjects.length === 0 ? (
           <p className="muted" style={{ margin: 0 }}>
             {t("remote.noPanes")}
           </p>
         ) : (
           <ul className="remote__panes">
-            {panes.map(({ project, role, id }) => {
-              const allowed = remote.allowedPanes.includes(id);
-              const lock = lockOf(remote, id);
-              const holding = lock?.state === "remote";
+            {activeProjects.map(({ project, ids, aliveIds }) => {
+              const allowed = ids.some((id) => remote.allowedPanes.includes(id));
+              const locks = aliveIds.map((id) => ({ id, lock: lockOf(remote, id) }));
+              const remoteHeld = locks.filter((x) => x.lock?.state === "remote");
+              const userHeld = locks.filter(
+                (x) => x.lock?.reclaimed || x.lock?.state === "user",
+              );
+              const holding = remoteHeld.length > 0;
+              const topId = paneId(project.id, "claude");
+              const badgeStatus =
+                status[remoteHeld[0]?.id ?? topId] ?? status[aliveIds[0]];
               return (
-                <li key={id} className={`remote__pane ${holding ? "remote__pane--remote" : ""}`}>
+                <li
+                  key={project.id}
+                  className={`remote__pane ${holding ? "remote__pane--remote" : ""}`}
+                >
                   <input
                     type="checkbox"
                     checked={allowed}
                     aria-label={t("remote.allowPane", { name })}
                     title={t("remote.allowPane", { name })}
-                    onChange={(e) => void remoteApi.setPaneAllowed(id, e.target.checked)}
+                    onChange={(e) => void setProjectAllowed(ids, e.target.checked)}
                   />
-                  <span className="remote__name">
-                    {project.name} · {t(role === "claude" ? "remote.top" : "remote.bottom")}
-                  </span>
+                  <span className="remote__name">{project.name}</span>
                   <span className={`remote__chip ${holding ? "remote__chip--remote" : ""}`}>
                     {holding
                       ? t("remote.lockRemote", { name })
-                      : lock?.state === "user"
+                      : userHeld.length > 0
                         ? t("remote.lockUser")
                         : t("remote.lockFree")}
                   </span>
                   <span className="remote__meta">
-                    <StatusBadge status={status[id]} />{" "}
+                    <StatusBadge status={badgeStatus} />{" "}
                     {holding && (
-                      <button className="btn btn--small" onClick={() => void remoteApi.reclaim(id)}>
+                      <button
+                        className="btn btn--small"
+                        onClick={() =>
+                          void Promise.all(remoteHeld.map((x) => remoteApi.reclaim(x.id)))
+                        }
+                      >
                         {t("remote.reclaim")}
                       </button>
                     )}
-                    {!holding && (lock?.reclaimed || lock?.state === "user") && allowed && (
-                      <button className="btn btn--small" onClick={() => void remoteApi.userRelease(id)}>
+                    {!holding && userHeld.length > 0 && allowed && (
+                      <button
+                        className="btn btn--small"
+                        onClick={() =>
+                          void Promise.all(userHeld.map((x) => remoteApi.userRelease(x.id)))
+                        }
+                      >
                         {t("remote.userRelease")}
                       </button>
                     )}

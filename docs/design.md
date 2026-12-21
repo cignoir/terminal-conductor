@@ -170,7 +170,7 @@ Shift+Enter で Claude Code 2.1.322 の入力欄が改行されることは確�
 
 - 新しく Claude を起動するときは、アプリ側で UUID を生成し `claude --session-id <uuid> --settings <tc-hooks.json>` で起動する。生成した ID は `PaneState.claudeSessionId` に保存する。
 - 復元時は `claude --resume <claudeSessionId> --settings <tc-hooks.json>` で起動する。`--continue` はそのディレクトリで最後に使った会話を開くだけなので、同じプロジェクトで別途 `claude` を使っていると別の会話を拾ってしまう。だから復元には使わない。
-- **Claude の自動起動は既定でオフ**（特定の AI に依存しないため。2026-11-12 に変更）。オフのときは上のペインも普通のシェルとして開き、前回の会話があれば「再開する」（`--resume`）、フォルダに会話記録があれば「直前の会話を続ける」（`--continue`）のボタンを出す。押すとそのコマンドを打ち込む。設定の `autoStartClaude` をオンにすると、以下のとおり自動で起動・再開する。
+- **Claude の自動起動は既定でオフ**（特定の AI に依存しないため。2026-11-12 に変更）。オフのときは上のペインも普通のシェルとして開き、そのフォルダに Claude・Codex・Antigravity の前回会話があれば更新日時が新しい順に再開ボタンを並べて出す（2026-12-21 に agy・Codex 対応を追加）。押すと `claude --resume` / `--continue`、`codex resume <id>`、`agy --conversation <id>` をペインに打ち込む。設定の `autoStartClaude` をオンにすると、以下のとおり自動で起動・再開する。
 - 例外として、自動起動がオンで、プロジェクトを追加するときに「直前の会話を引き継ぐ」を選んだ場合だけ、最初の 1 回を `claude --continue` で起動する（ほかのターミナルからの移行用）。セッション ID は SessionStart の hook で受け取り、以降は `--resume` になる。フォルダから一括で取り込んだプロジェクトでは使わない。ほかのターミナルで同じフォルダの Claude が動いたままだと、同じ会話を 2 か所で使うことになるため、追加のダイアログで先に終了するよう案内する。
 - `/clear` すると新しいセッションになる。そのため、hook を受けるたびに payload の `session_id` で `claudeSessionId` を上書きする。
 

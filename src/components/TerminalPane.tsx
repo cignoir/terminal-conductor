@@ -3,17 +3,25 @@ import { api } from "../api";
 import { paneCwd, useStore } from "../store";
 import { blurTerminal, getTerminal } from "../terminal/cache";
 import { useT } from "../i18n";
-import { Hand, History, MessageSquarePlus, Play, RotateCcw, Send, X } from "lucide-react";
+import { Hand, MessageSquarePlus, Play, RotateCcw, Send, X } from "lucide-react";
 import { clientLabel, lockOf, remoteApi } from "../remote";
 import { IconButton } from "./IconButton";
 import {
+  type Agent,
   type LaunchMode,
   type PaneRole,
   type Project,
   type ResumeInfo,
+  type ResumeOption,
   type Settings,
   paneId,
 } from "../types";
+
+const AGENT_LABEL: Record<Agent, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  agy: "Antigravity",
+};
 
 /** Ask a mounted pane to kill its process and start again. */
 export function requestRestart(id: string, fresh: boolean) {
@@ -164,13 +172,33 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
     if (focused) getTerminal(id, useStore.getState().settings).term.focus();
   }, [focused, id]);
 
+  // Refit right away when the side panel opens/closes (single click, not a drag)
+  // so the scrollbar snaps to the new width without waiting for the drag debounce.
+  useEffect(() => {
+    const frame = requestAnimationFrame(() =>
+      getTerminal(id, useStore.getState().settings).fitNow(),
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [id, project.imagesOpen]);
+
   const startClaude = (mode: LaunchMode) => {
     setOffer(null);
     void api.claudeLaunch(id, project.path, mode).catch((e) => setError(String(e)));
     getTerminal(id, useStore.getState().settings).term.focus();
   };
+  const resumeOption = (opt: ResumeOption) => {
+    if (opt.agent === "claude") {
+      startClaude(opt.id ? "resume" : "continue");
+      return;
+    }
+    if (!opt.id) return;
+    setOffer(null);
+    void api.conversationResume(id, opt.agent, opt.id, true).catch((e) => setError(String(e)));
+    getTerminal(id, useStore.getState().settings).term.focus();
+  };
+  const resumeOptions = offer?.options ?? [];
   const showOffer =
-    !!offer && (!!offer.sessionId || offer.canContinue) && !claudeRunning && alive !== false;
+    !!offer && resumeOptions.length > 0 && !claudeRunning && alive !== false;
 
   return (
     <div
@@ -204,13 +232,18 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
       <div className="pane__host" ref={hostRef} />
       {showOffer && (
         <div className="pane__bar pane__bar--offer">
-          <span>{offer.sessionId ? t("pane.resumeFound") : t("pane.continueFound")}</span>
-          <IconButton
-            icon={offer.sessionId ? Play : History}
-            variant="primary"
-            label={offer.sessionId ? t("pane.resumeTip") : t("pane.continueTip")}
-            onClick={() => startClaude(offer.sessionId ? "resume" : "continue")}
-          />
+          <span>{t("pane.previousFound")}</span>
+          {resumeOptions.map((opt, i) => (
+            <button
+              key={opt.agent}
+              type="button"
+              className={`btn btn--small ${i === 0 ? "btn--primary" : ""}`}
+              data-tip={t("pane.resumeAgentTip", { agent: AGENT_LABEL[opt.agent] })}
+              onClick={() => resumeOption(opt)}
+            >
+              <Play size={13} /> {AGENT_LABEL[opt.agent]}
+            </button>
+          ))}
           <IconButton icon={MessageSquarePlus} label={t("pane.newClaudeTip")} onClick={() => startClaude("new")} />
           <IconButton icon={X} label={t("pane.dismiss")} onClick={() => setOffer(null)} />
         </div>

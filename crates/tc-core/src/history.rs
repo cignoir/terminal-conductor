@@ -814,6 +814,53 @@ fn latest_agy_conversation_in(
     best.map(|(_, id, path)| (id, path))
 }
 
+/// The most recently modified Antigravity CLI conversation id and its
+/// timestamp (Unix millis) for `cwd`, even if `transcript.jsonl` is absent.
+pub fn latest_agy_conversation_info(cwd: &str) -> Option<(String, i64)> {
+    let dir = agy_data_dir()?;
+    latest_agy_conversation_info_in(&dir.join("conversation_summaries.db"), cwd)
+}
+
+fn latest_agy_conversation_info_in(db_path: &Path, cwd: &str) -> Option<(String, i64)> {
+    let target = normalize_folder(cwd);
+    if target.is_empty() || !db_path.is_file() {
+        return None;
+    }
+    let src = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let mut stmt = src
+        .prepare(
+            "SELECT conversation_id, workspace_uris, last_modified_time
+             FROM conversation_summaries WHERE coalesce(nesting_depth, 0) = 0",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })
+        .ok()?;
+
+    let mut best: Option<((i64, String), String)> = None;
+    for row in rows.flatten() {
+        let (id, uris, modified) = row;
+        if !is_safe_id(&id) {
+            continue;
+        }
+        if !file_uris(&uris).iter().any(|u| normalize_folder(u) == target) {
+            continue;
+        }
+        let ts = parse_time_ms(&modified).unwrap_or(0);
+        let key = (ts, modified);
+        if best.as_ref().is_none_or(|(b, _)| key > *b) {
+            best = Some((key, id));
+        }
+    }
+    best.map(|((ts, _), id)| (id, ts))
+}
+
 fn codex_sessions_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("CODEX_HOME") {
         return Some(PathBuf::from(d).join("sessions"));
@@ -871,6 +918,17 @@ fn collect_codex_jsonl(dir: &Path, out: &mut Vec<(i64, PathBuf)>) {
 /// (excluding subagent threads).
 pub fn latest_codex_conversation(cwd: &str) -> Option<(String, PathBuf)> {
     latest_codex_conversation_in(&codex_sessions_dir()?, cwd)
+}
+
+/// The most recently modified Codex CLI conversation id and its mtime (Unix
+/// millis) for `cwd` (excluding subagent threads).
+pub fn latest_codex_conversation_info(cwd: &str) -> Option<(String, i64)> {
+    let (id, path) = latest_codex_conversation(cwd)?;
+    if !is_safe_id(&id) {
+        return None;
+    }
+    let mtime = std::fs::metadata(&path).map(|m| mtime_ms(&m)).unwrap_or(0);
+    Some((id, mtime))
 }
 
 fn latest_codex_conversation_in(sessions_dir: &Path, cwd: &str) -> Option<(String, PathBuf)> {
