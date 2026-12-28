@@ -24,7 +24,7 @@ import { parseOsc7501 } from "./terminal/osc7501";
 import { resolveLang, t as translateNow, useT } from "./i18n";
 import { focusTerminal, pasteFilesToTerminal, redrawTerminal, screenTextOf } from "./terminal/cache";
 import { refreshRemote, remoteApi } from "./remote";
-import { type ImageItem, type StatusUpdate, paneId } from "./types";
+import { type EndpointProgress, type ImageItem, type StatusUpdate, paneId } from "./types";
 
 async function setupNotifications() {
   let granted = await isPermissionGranted().catch(() => false);
@@ -117,6 +117,14 @@ export default function App() {
       listen<{ paneId: string; items: ImageItem[] }>("images-changed", (e) =>
         useStore.getState().setImages(e.payload.paneId, e.payload.items),
       ),
+    );
+    unsubs.push(
+      listen<EndpointProgress>("endpoint-progress", (e) => {
+        useStore.getState().applyEndpointProgress(e.payload);
+        if (e.payload.stage === "ready") {
+          window.dispatchEvent(new CustomEvent("tc-offer-dismiss", { detail: e.payload.paneId }));
+        }
+      }),
     );
     let dropTarget: HTMLElement | null = null;
     const setDropTarget = (el: HTMLElement | null) => {

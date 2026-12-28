@@ -3,23 +3,27 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { PROJECT_COLORS, flushDocuments, folderName, shellDirOf, useStore } from "../store";
-import type { CloseAction, Project, ShellName } from "../types";
+import type { CloseAction, Endpoint, EndpointModel, Project, ServerConfig, ShellName } from "../types";
 import { applySettingsToAll } from "../terminal/cache";
 import { confirmDialog } from "../confirm";
 import { UpdatePanel } from "./UpdatePanel";
+import { updateNeedsAttention, useUpdater } from "../updater";
 import { type RemoteConfig, listenText, remoteApi } from "../remote";
 import { LANGUAGES, useT, type LanguageSetting, type MessageKey } from "../i18n";
+import { Cpu, Download, RadioTower, SlidersHorizontal, TextSearch } from "lucide-react";
 
 function Modal({
   title,
   children,
   onClose,
   footer,
+  className,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
   footer: ReactNode;
+  className?: string;
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -30,7 +34,7 @@ function Modal({
   }, [onClose]);
   return (
     <div className="overlay" onMouseDown={onClose}>
-      <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
+      <div className={`modal ${className ?? ""}`} onMouseDown={(e) => e.stopPropagation()}>
         <h2 className="modal__title">{title}</h2>
         <div className="modal__body">{children}</div>
         <div className="modal__footer">{footer}</div>
@@ -499,6 +503,316 @@ function RemoteSettings() {
   );
 }
 
+function parseModelsText(text: string): EndpointModel[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const parts = line.split(",").map((s) => s.trim());
+      const model = parts[0] ?? "";
+      const label = parts[1] || model;
+      const alias = parts[2] ?? "";
+      return { model, label, alias };
+    })
+    .filter((m) => m.model.length > 0);
+}
+
+function formatModelsText(models: EndpointModel[]): string {
+  return models
+    .map((m) => [m.model, m.label, m.alias].filter((x, i) => i < 2 || x).join(", "))
+    .join("\n");
+}
+
+function EndpointSettings() {
+  const t = useT();
+  const endpoints = useStore((s) => s.endpoints);
+  const setEndpoints = useStore((s) => s.setEndpoints);
+  const set = useStore((s) => s.set);
+
+  const [editingIndex, setEditingIndex] = useState<number | "new" | null>(null);
+  const [id, setId] = useState("");
+  const [label, setLabel] = useState("");
+  const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:8080/v1");
+  const [contextWindow, setContextWindow] = useState(65536);
+  const [reasoningEffort, setReasoningEffort] = useState("");
+  const [serverKind, setServerKind] = useState<"none" | "llama-router">("none");
+  const [serverStart, setServerStart] = useState("");
+  const [modelsText, setModelsText] = useState("");
+  const [defaultModel, setDefaultModel] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const startNew = (preset?: "llama" | "ollama") => {
+    setEditingIndex("new");
+    setError(null);
+    if (preset === "llama") {
+      setId("glimmer");
+      setLabel("glimmer");
+      setBaseUrl("http://127.0.0.1:8080/v1");
+      setContextWindow(65536);
+      setReasoningEffort("low");
+      setServerKind("llama-router");
+      setServerStart("G:\\workspace\\glimmer\\start-router.bat");
+      setModelsText("glimmer-q3, Q3（速い）, glimmer-q3\nglimmer-q4, Q4（質を優先）, glimmer-q4");
+      setDefaultModel("glimmer-q3");
+    } else if (preset === "ollama") {
+      setId("gemma4");
+      setLabel("gemma4");
+      setBaseUrl("http://127.0.0.1:11434/v1");
+      setContextWindow(32768);
+      setReasoningEffort("");
+      setServerKind("none");
+      setServerStart("");
+      setModelsText("gemma4:e4b, e4b, gemma4-e4b");
+      setDefaultModel("gemma4:e4b");
+    } else {
+      setId("");
+      setLabel("");
+      setBaseUrl("http://127.0.0.1:8080/v1");
+      setContextWindow(65536);
+      setReasoningEffort("");
+      setServerKind("none");
+      setServerStart("");
+      setModelsText("");
+      setDefaultModel("");
+    }
+  };
+
+  const startEdit = (idx: number) => {
+    const ep = endpoints[idx];
+    if (!ep) return;
+    setEditingIndex(idx);
+    setId(ep.id);
+    setLabel(ep.label);
+    setBaseUrl(ep.baseUrl);
+    setContextWindow(ep.contextWindow);
+    setReasoningEffort(ep.reasoningEffort ?? "");
+    setServerKind(ep.server.kind);
+    setServerStart(ep.server.kind === "llama-router" ? ep.server.start : "");
+    setModelsText(formatModelsText(ep.models));
+    setDefaultModel(ep.defaultModel);
+    setError(null);
+  };
+
+  const parsedModels = parseModelsText(modelsText);
+
+  const persist = async (next: Endpoint[]) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const saved = await api.endpointsSave(next);
+      setEndpoints(saved);
+      set({ notice: t("endpoints.saved") });
+      setEditingIndex(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveForm = () => {
+    const models = parseModelsText(modelsText);
+    const chosenDefault =
+      models.some((m) => m.model === defaultModel)
+        ? defaultModel
+        : (models[0]?.model ?? "");
+    const server: ServerConfig =
+      serverKind === "llama-router"
+        ? { kind: "llama-router", start: serverStart.trim() }
+        : { kind: "none" };
+    const entry: Endpoint = {
+      id: id.trim(),
+      label: label.trim() || id.trim(),
+      baseUrl: baseUrl.trim(),
+      contextWindow: Number(contextWindow) || 32768,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      models,
+      defaultModel: chosenDefault,
+      server,
+    };
+    const next =
+      editingIndex === "new"
+        ? [...endpoints, entry]
+        : endpoints.map((e, i) => (i === editingIndex ? entry : e));
+    void persist(next);
+  };
+
+  const remove = (idx: number) => {
+    const next = endpoints.filter((_, i) => i !== idx);
+    void persist(next);
+  };
+
+  return (
+    <div className="endpoints">
+      <div className="endpoints__head">
+        <strong>{t("endpoints.title")}</strong>
+        {editingIndex === null && (
+          <div className="endpoints__btns">
+            <button type="button" className="btn btn--small" onClick={() => startNew("llama")}>
+              {t("endpoints.presetLlama")}
+            </button>
+            <button type="button" className="btn btn--small" onClick={() => startNew("ollama")}>
+              {t("endpoints.presetOllama")}
+            </button>
+            <button type="button" className="btn btn--small btn--primary" onClick={() => startNew()}>
+              {t("endpoints.add")}
+            </button>
+          </div>
+        )}
+      </div>
+      <p className="field__hint" style={{ margin: "4px 0 8px" }}>
+        {t("endpoints.hint")}
+      </p>
+      {endpoints.length === 0 && editingIndex === null && (
+        <p className="muted" style={{ margin: "4px 0" }}>
+          {t("endpoints.empty")}
+        </p>
+      )}
+      {endpoints.length > 0 && (
+        <ul className="endpoints__list">
+          {endpoints.map((ep, i) => (
+            <li key={ep.id} className="endpoints__item">
+              <div className="endpoints__info">
+                <strong>{ep.label}</strong> <span className="muted">({ep.id})</span>
+                <div className="muted endpoints__meta">
+                  {ep.baseUrl} · {ep.models.map((m) => m.label || m.model).join(", ")}
+                </div>
+              </div>
+              <div className="endpoints__btns">
+                <button
+                  type="button"
+                  className="btn btn--small"
+                  disabled={busy}
+                  onClick={() => startEdit(i)}
+                >
+                  {t("endpoints.edit")}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--small btn--danger"
+                  disabled={busy}
+                  onClick={() => remove(i)}
+                >
+                  {t("endpoints.delete")}
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {editingIndex !== null && (
+        <div className="endpoints__form">
+          <div className="field__grid">
+            <Field label={t("endpoints.id")} hint={t("endpoints.idHint")}>
+              <input value={id} onChange={(e) => setId(e.target.value)} placeholder="glimmer" />
+            </Field>
+            <Field label={t("endpoints.label")}>
+              <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="glimmer" />
+            </Field>
+          </div>
+          <Field label={t("endpoints.baseUrl")}>
+            <input
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder="http://127.0.0.1:8080/v1"
+            />
+          </Field>
+          <div className="field__grid">
+            <Field label={t("endpoints.contextWindow")}>
+              <input
+                type="number"
+                min={1024}
+                step={1024}
+                value={contextWindow}
+                onChange={(e) => setContextWindow(Number(e.target.value) || 32768)}
+              />
+            </Field>
+            <Field label={t("endpoints.reasoningEffort")}>
+              <select
+                value={reasoningEffort}
+                onChange={(e) => setReasoningEffort(e.target.value)}
+              >
+                <option value="">{t("endpoints.reasoningNone")}</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </Field>
+          </div>
+          <Field label={t("endpoints.serverKind")}>
+            <select
+              value={serverKind}
+              onChange={(e) => setServerKind(e.target.value as "none" | "llama-router")}
+            >
+              <option value="none">{t("endpoints.serverNone")}</option>
+              <option value="llama-router">{t("endpoints.serverLlamaRouter")}</option>
+            </select>
+          </Field>
+          {serverKind === "llama-router" && (
+            <Field label={t("endpoints.serverStart")}>
+              <input
+                value={serverStart}
+                onChange={(e) => setServerStart(e.target.value)}
+                placeholder="G:\workspace\glimmer\start-router.bat"
+              />
+            </Field>
+          )}
+          <Field label={t("endpoints.models")} hint={t("endpoints.modelsHint")}>
+            <textarea
+              className="endpoints__textarea"
+              rows={3}
+              value={modelsText}
+              onChange={(e) => setModelsText(e.target.value)}
+              placeholder={"glimmer-q3, Q3（速い）, glimmer-q3\nglimmer-q4, Q4（質を優先）, glimmer-q4"}
+            />
+          </Field>
+          {parsedModels.length > 0 && (
+            <Field label={t("endpoints.defaultModel")}>
+              <select
+                value={
+                  parsedModels.some((m) => m.model === defaultModel)
+                    ? defaultModel
+                    : parsedModels[0].model
+                }
+                onChange={(e) => setDefaultModel(e.target.value)}
+              >
+                {parsedModels.map((m) => (
+                  <option key={m.model} value={m.model}>
+                    {m.label || m.model} ({m.model})
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
+          {error && <p className="error">{error}</p>}
+          <div className="endpoints__actions">
+            <button
+              type="button"
+              className="btn btn--small btn--ghost"
+              disabled={busy}
+              onClick={() => setEditingIndex(null)}
+            >
+              {t("dialog.cancel")}
+            </button>
+            <button
+              type="button"
+              className="btn btn--small btn--primary"
+              disabled={busy}
+              onClick={saveForm}
+            >
+              {t("endpoints.save")}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+type SettingsTab = "general" | "endpoints" | "history" | "remote" | "updates";
+
 export function SettingsDialog() {
   const t = useT();
   const settings = useStore((s) => s.settings);
@@ -506,134 +820,178 @@ export function SettingsDialog() {
   const claudePath = useStore((s) => s.claudePath);
   const dataDir = useStore((s) => s.dataDir);
   const set = useStore((s) => s.set);
-  const [draft, setDraft] = useState(settings);
+  const updateBadge = useUpdater((s) => updateNeedsAttention(s.phase));
+  const [tab, setTab] = useState<SettingsTab>("general");
   const close = () => set({ dialog: null });
+
+  const patch = (p: Partial<typeof settings>) => {
+    const next = { ...settings, ...p };
+    setSettings(p);
+    if ("fontFamily" in p || "fontSize" in p || "scrollback" in p) {
+      applySettingsToAll(next);
+    }
+  };
+
+  const tabs: { id: SettingsTab; label: MessageKey; icon: typeof SlidersHorizontal; dot?: boolean }[] = [
+    { id: "general", label: "settings.tabGeneral", icon: SlidersHorizontal },
+    { id: "endpoints", label: "settings.tabEndpoints", icon: Cpu },
+    { id: "history", label: "settings.tabHistory", icon: TextSearch },
+    { id: "remote", label: "settings.tabRemote", icon: RadioTower },
+    { id: "updates", label: "settings.tabUpdates", icon: Download, dot: updateBadge },
+  ];
 
   return (
     <Modal
       title={t("settings.title")}
+      className="modal--settings"
       onClose={close}
       footer={
         <>
           <span className="spacer" />
-          <button className="btn btn--ghost" onClick={close}>
-            {t("dialog.cancel")}
-          </button>
-          <button
-            className="btn btn--primary"
-            onClick={() => {
-              setSettings(draft);
-              applySettingsToAll(draft);
-              close();
-            }}
-          >
-            {t("dialog.save")}
+          <button className="btn btn--primary" onClick={close}>
+            {t("settings.close")}
           </button>
         </>
       }
     >
-      <Field label={t("settings.language")}>
-        <select
-          value={draft.language}
-          onChange={(e) => setDraft({ ...draft, language: e.target.value as LanguageSetting })}
-        >
-          <option value="auto">{t("settings.languageAuto")}</option>
-          {LANGUAGES.map((l) => (
-            <option key={l.value} value={l.value}>
-              {l.label}
-            </option>
+      <div className="settings-layout">
+        <nav className="settings-nav" role="tablist" aria-label={t("settings.title")}>
+          {tabs.map(({ id, label, icon: Icon, dot }) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              className={`settings-nav__item ${tab === id ? "settings-nav__item--on" : ""}`}
+              onClick={() => setTab(id)}
+            >
+              <Icon size={15} />
+              <span>{t(label)}</span>
+              {dot && <span className="settings-nav__dot" aria-hidden />}
+            </button>
           ))}
-        </select>
-      </Field>
-      <Field label={t("settings.font")} hint={t("settings.fontHint")}>
-        <input
-          value={draft.fontFamily}
-          onChange={(e) => setDraft({ ...draft, fontFamily: e.target.value })}
-          spellCheck={false}
-        />
-      </Field>
-      <div className="field__grid">
-        <Field label={t("settings.fontSize")}>
-          <input
-            type="number"
-            min={8}
-            max={32}
-            value={draft.fontSize}
-            onChange={(e) => setDraft({ ...draft, fontSize: Number(e.target.value) || 14 })}
-          />
-        </Field>
-        <Field label={t("settings.scrollback")}>
-          <input
-            type="number"
-            min={1000}
-            max={100000}
-            step={1000}
-            value={draft.scrollback}
-            onChange={(e) => setDraft({ ...draft, scrollback: Number(e.target.value) || 5000 })}
-          />
-        </Field>
+        </nav>
+        <div className="settings-pane" role="tabpanel">
+          {tab === "general" && (
+            <>
+              <h3 className="settings-section">{t("settings.sectionAppearance")}</h3>
+              <div className="field__grid">
+                <Field label={t("settings.language")}>
+                  <select
+                    value={settings.language}
+                    onChange={(e) => patch({ language: e.target.value as LanguageSetting })}
+                  >
+                    <option value="auto">{t("settings.languageAuto")}</option>
+                    {LANGUAGES.map((l) => (
+                      <option key={l.value} value={l.value}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label={t("settings.fontSize")}>
+                  <input
+                    type="number"
+                    min={8}
+                    max={32}
+                    value={settings.fontSize}
+                    onChange={(e) => patch({ fontSize: Number(e.target.value) || 14 })}
+                  />
+                </Field>
+              </div>
+              <div className="field__grid">
+                <Field label={t("settings.font")} hint={t("settings.fontHint")}>
+                  <input
+                    value={settings.fontFamily}
+                    onChange={(e) => patch({ fontFamily: e.target.value })}
+                    spellCheck={false}
+                  />
+                </Field>
+                <Field label={t("settings.scrollback")}>
+                  <input
+                    type="number"
+                    min={1000}
+                    max={100000}
+                    step={1000}
+                    value={settings.scrollback}
+                    onChange={(e) => patch({ scrollback: Number(e.target.value) || 5000 })}
+                  />
+                </Field>
+              </div>
+
+              <h3 className="settings-section">{t("settings.sectionBehavior")}</h3>
+              <div className="field__grid">
+                <Field label={t("settings.defaultShell")}>
+                  <select
+                    value={settings.defaultShell}
+                    onChange={(e) => patch({ defaultShell: e.target.value as ShellName })}
+                  >
+                    {SHELLS.filter((s) => s.value).map((s) => (
+                      <option key={s.value} value={s.value}>
+                        {t(s.label)}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label={t("settings.closeAction")}>
+                  <select
+                    value={settings.closeAction}
+                    onChange={(e) => patch({ closeAction: e.target.value as CloseAction })}
+                  >
+                    <option value="ask">{t("settings.closeAsk")}</option>
+                    <option value="tray">{t("settings.closeTray")}</option>
+                    <option value="quit">{t("settings.closeQuit")}</option>
+                  </select>
+                </Field>
+              </div>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={settings.notifications}
+                  onChange={(e) => patch({ notifications: e.target.checked })}
+                />
+                {t("settings.notifications")}
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={settings.autoOpenImages}
+                  onChange={(e) => patch({ autoOpenImages: e.target.checked })}
+                />
+                {t("settings.autoOpenImages")}
+              </label>
+              <div className="check-block">
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={settings.autoStartClaude}
+                    onChange={(e) => patch({ autoStartClaude: e.target.checked })}
+                  />
+                  {t("settings.autoStartClaude")}
+                </label>
+                <span className="field__hint">{t("settings.autoStartClaudeHint")}</span>
+              </div>
+
+              <h3 className="settings-section">{t("settings.sectionAbout")}</h3>
+              <dl className="about">
+                <dt>Claude Code</dt>
+                <dd>{claudePath ?? t("settings.claudeMissing")}</dd>
+                <dt>{t("settings.dataDir")}</dt>
+                <dd>{dataDir}</dd>
+              </dl>
+            </>
+          )}
+          {tab === "endpoints" && <EndpointSettings />}
+          {tab === "history" && (
+            <HistorySettings
+              enabled={settings.historySearch}
+              onChange={(v) => patch({ historySearch: v })}
+            />
+          )}
+          {tab === "remote" && <RemoteSettings />}
+          {tab === "updates" && <UpdatePanel />}
+        </div>
       </div>
-      <Field label={t("settings.defaultShell")}>
-        <select
-          value={draft.defaultShell}
-          onChange={(e) => setDraft({ ...draft, defaultShell: e.target.value as ShellName })}
-        >
-          {SHELLS.filter((s) => s.value).map((s) => (
-            <option key={s.value} value={s.value}>
-              {t(s.label)}
-            </option>
-          ))}
-        </select>
-      </Field>
-      <Field label={t("settings.closeAction")}>
-        <select
-          value={draft.closeAction}
-          onChange={(e) => setDraft({ ...draft, closeAction: e.target.value as CloseAction })}
-        >
-          <option value="ask">{t("settings.closeAsk")}</option>
-          <option value="tray">{t("settings.closeTray")}</option>
-          <option value="quit">{t("settings.closeQuit")}</option>
-        </select>
-      </Field>
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={draft.notifications}
-          onChange={(e) => setDraft({ ...draft, notifications: e.target.checked })}
-        />
-        {t("settings.notifications")}
-      </label>
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={draft.autoOpenImages}
-          onChange={(e) => setDraft({ ...draft, autoOpenImages: e.target.checked })}
-        />
-        {t("settings.autoOpenImages")}
-      </label>
-      <div className="check-block">
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={draft.autoStartClaude}
-            onChange={(e) => setDraft({ ...draft, autoStartClaude: e.target.checked })}
-          />
-          {t("settings.autoStartClaude")}
-        </label>
-        <span className="field__hint">{t("settings.autoStartClaudeHint")}</span>
-      </div>
-      <HistorySettings
-        enabled={draft.historySearch}
-        onChange={(v) => setDraft({ ...draft, historySearch: v })}
-      />
-      <RemoteSettings />
-      <UpdatePanel />
-      <dl className="about">
-        <dt>Claude Code</dt>
-        <dd>{claudePath ?? t("settings.claudeMissing")}</dd>
-        <dt>{t("settings.dataDir")}</dt>
-        <dd>{dataDir}</dd>
-      </dl>
     </Modal>
   );
 }

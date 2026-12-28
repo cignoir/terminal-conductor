@@ -82,6 +82,7 @@ function ProjectHeader({ project }: { project: Project }) {
   const t = useT();
   const git = useStore((s) => s.git[project.id]);
   const status = useStore((s) => projectStatus(s, project.id));
+  const localEndpoint = useStore((s) => s.paneEndpoint[paneId(project.id, "claude")]);
   const message = useStore((s) => lastMessage(s, project.id));
   const title = useStore((s) => s.sessions[paneId(project.id, "claude")]?.sessionTitle);
   const summarizing = useStore((s) => s.summarizing[project.id]);
@@ -121,6 +122,7 @@ function ProjectHeader({ project }: { project: Project }) {
         <span className="phead__dot" style={{ background: project.color }} />
         <h1 className="phead__name">{project.name}</h1>
         <StatusBadge status={status} />
+        {localEndpoint && <span className="chip chip--local">{localEndpoint}</span>}
         {git?.branch && (
           <span className="chip" data-tip={t("project.gitBranch")}>
             {git.branch}

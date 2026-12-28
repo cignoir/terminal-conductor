@@ -3,11 +3,13 @@ import { api } from "../api";
 import { paneCwd, useStore } from "../store";
 import { blurTerminal, getTerminal } from "../terminal/cache";
 import { useT } from "../i18n";
-import { Hand, MessageSquarePlus, Play, RotateCcw, Send, X } from "lucide-react";
+import { ChevronDown, Hand, Loader2, MessageSquarePlus, Play, RotateCcw, Send, X } from "lucide-react";
 import { clientLabel, lockOf, remoteApi } from "../remote";
+import { openContextMenu } from "./ContextMenu";
 import { IconButton } from "./IconButton";
 import {
   type Agent,
+  type Endpoint,
   type LaunchMode,
   type PaneRole,
   type Project,
@@ -71,10 +73,17 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
   const setAlive = useStore((s) => s.setAlive);
   const [error, setError] = useState<string | null>(null);
   const [offer, setOfferState] = useState<ResumeInfo | null>(() => offers.get(id) ?? null);
+  const [offerDismissed, setOfferDismissed] = useState(false);
   const setOffer = (o: ResumeInfo | null) => {
     offers.set(id, o);
     setOfferState(o);
+    if (o !== null) setOfferDismissed(false);
   };
+  const endpoints = useStore((s) => s.endpoints);
+  const endpointSelectedModel = useStore((s) => s.endpointSelectedModel);
+  const setEndpointSelectedModel = useStore((s) => s.setEndpointSelectedModel);
+  const endpointProgress = useStore((s) => s.endpointProgress[id] ?? null);
+  const clearEndpointProgress = useStore((s) => s.clearEndpointProgress);
   // Hide the Resume offer once Claude reports in (e.g. typed by hand).
   const claudeRunning = useStore((s) => s.status[id] !== undefined && s.status[id] !== "exited");
   const shell = project.shell ?? settings.defaultShell;
@@ -161,7 +170,10 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
 
   useEffect(() => {
     const onDismiss = (e: Event) => {
-      if ((e as CustomEvent<string>).detail === id) setOffer(null);
+      if ((e as CustomEvent<string>).detail === id) {
+        setOffer(null);
+        setOfferDismissed(true);
+      }
     };
     window.addEventListener("tc-offer-dismiss", onDismiss);
     return () => window.removeEventListener("tc-offer-dismiss", onDismiss);
@@ -183,7 +195,17 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
 
   const startClaude = (mode: LaunchMode) => {
     setOffer(null);
+    setOfferDismissed(true);
     void api.claudeLaunch(id, project.path, mode).catch((e) => setError(String(e)));
+    getTerminal(id, useStore.getState().settings).term.focus();
+  };
+  const launchEndpoint = (ep: Endpoint, model?: string, resumeId?: string) => {
+    const chosen = model ?? endpointSelectedModel[ep.id] ?? ep.defaultModel;
+    setOffer(null);
+    setOfferDismissed(true);
+    void api
+      .endpointLaunch(id, ep.id, chosen, resumeId)
+      .catch((e) => setError(String(e)));
     getTerminal(id, useStore.getState().settings).term.focus();
   };
   const resumeOption = (opt: ResumeOption) => {
@@ -192,13 +214,40 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
       return;
     }
     if (!opt.id) return;
+    if (opt.agent === "codex" && opt.provider) {
+      const ep = endpoints.find((e) => e.id === opt.provider);
+      if (ep) {
+        launchEndpoint(ep, opt.model ?? ep.defaultModel, opt.id);
+        return;
+      }
+    }
     setOffer(null);
+    setOfferDismissed(true);
     void api.conversationResume(id, opt.agent, opt.id, true).catch((e) => setError(String(e)));
     getTerminal(id, useStore.getState().settings).term.focus();
   };
+  const openModelMenu = (e: React.MouseEvent, ep: Endpoint) => {
+    e.stopPropagation();
+    const cur = endpointSelectedModel[ep.id] ?? ep.defaultModel;
+    openContextMenu(
+      e,
+      ep.models.map((m) => ({
+        label: `${m.model === cur ? "✓ " : ""}${m.label || m.model}`,
+        onSelect: () => setEndpointSelectedModel(ep.id, m.model),
+      })),
+    );
+  };
   const resumeOptions = offer?.options ?? [];
+  const hasEndpoints = role === "claude" && endpoints.length > 0;
+  const preparing =
+    endpointProgress !== null &&
+    (endpointProgress.stage === "starting" || endpointProgress.stage === "loading");
   const showOffer =
-    !!offer && resumeOptions.length > 0 && !claudeRunning && alive !== false;
+    !preparing &&
+    !offerDismissed &&
+    (resumeOptions.length > 0 || hasEndpoints) &&
+    !claudeRunning &&
+    alive !== false;
 
   return (
     <div
@@ -230,22 +279,96 @@ export function TerminalPane({ project, role, focused, onFocus }: Props) {
         </div>
       )}
       <div className="pane__host" ref={hostRef} />
+      {preparing && endpointProgress && (
+        <div className="pane__bar pane__bar--offer" role="status">
+          <Loader2 size={14} className="spin" />
+          <span>
+            {t(
+              endpointProgress.stage === "starting"
+                ? "pane.endpointStarting"
+                : "pane.endpointLoading",
+              { label: endpointProgress.label, secs: endpointProgress.elapsedSecs },
+            )}
+          </span>
+        </div>
+      )}
+      {endpointProgress?.stage === "error" && (
+        <div className="pane__bar">
+          <span className="error">{endpointProgress.error}</span>
+          <IconButton
+            icon={X}
+            label={t("pane.dismiss")}
+            onClick={() => clearEndpointProgress(id)}
+          />
+        </div>
+      )}
       {showOffer && (
         <div className="pane__bar pane__bar--offer">
-          <span>{t("pane.previousFound")}</span>
-          {resumeOptions.map((opt, i) => (
-            <button
-              key={opt.agent}
-              type="button"
-              className={`btn btn--small ${i === 0 ? "btn--primary" : ""}`}
-              data-tip={t("pane.resumeAgentTip", { agent: AGENT_LABEL[opt.agent] })}
-              onClick={() => resumeOption(opt)}
-            >
-              <Play size={13} /> {AGENT_LABEL[opt.agent]}
-            </button>
-          ))}
+          {resumeOptions.length > 0 && (
+            <>
+              <span>{t("pane.previousFound")}</span>
+              {resumeOptions.map((opt, i) => {
+                const label = opt.label ?? AGENT_LABEL[opt.agent];
+                return (
+                  <button
+                    key={`${opt.agent}:${opt.provider ?? ""}`}
+                    type="button"
+                    className={`btn btn--small ${i === 0 ? "btn--primary" : ""}`}
+                    data-tip={t("pane.resumeAgentTip", { agent: label })}
+                    onClick={() => resumeOption(opt)}
+                  >
+                    <Play size={13} /> {label}
+                  </button>
+                );
+              })}
+            </>
+          )}
+          {hasEndpoints && (
+            <>
+              <span>{t("pane.startLocal")}</span>
+              {endpoints.map((ep) => {
+                const chosenId = endpointSelectedModel[ep.id] ?? ep.defaultModel;
+                const chosenModel =
+                  ep.models.find((m) => m.model === chosenId) ?? ep.models[0];
+                const modelLabel = chosenModel?.label || chosenId;
+                return (
+                  <span key={ep.id} className="ep-btn">
+                    <button
+                      type="button"
+                      className="btn btn--small"
+                      data-tip={t("pane.startEndpointTip", {
+                        label: ep.label,
+                        model: modelLabel,
+                      })}
+                      onClick={() => launchEndpoint(ep, chosenId)}
+                    >
+                      <Play size={13} /> {ep.label} · {modelLabel}
+                    </button>
+                    {ep.models.length > 1 && (
+                      <button
+                        type="button"
+                        className="btn btn--small ep-btn__menu"
+                        aria-label={t("pane.chooseModel")}
+                        data-tip={t("pane.chooseModel")}
+                        onClick={(e) => openModelMenu(e, ep)}
+                      >
+                        <ChevronDown size={13} />
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
+            </>
+          )}
           <IconButton icon={MessageSquarePlus} label={t("pane.newClaudeTip")} onClick={() => startClaude("new")} />
-          <IconButton icon={X} label={t("pane.dismiss")} onClick={() => setOffer(null)} />
+          <IconButton
+            icon={X}
+            label={t("pane.dismiss")}
+            onClick={() => {
+              setOffer(null);
+              setOfferDismissed(true);
+            }}
+          />
         </div>
       )}
       {(alive === false || error) && (

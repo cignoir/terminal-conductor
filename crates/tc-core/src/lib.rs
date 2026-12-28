@@ -1,6 +1,7 @@
 //! Core of terminal-conductor. Deliberately free of Tauri types so it can be
 //! moved into a separate host process later.
 
+pub mod endpoints;
 pub mod history;
 pub mod hook;
 pub mod images;

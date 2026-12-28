@@ -7,7 +7,7 @@ import { confirmDialog } from "../confirm";
 import { t as translate, useT } from "../i18n";
 import { folderName, useStore } from "../store";
 import { getTerminal } from "../terminal/cache";
-import { type Agent, type HistoryHit, type HistoryProgress, paneId } from "../types";
+import { type Agent, type Endpoint, type HistoryHit, type HistoryProgress, paneId } from "../types";
 import { relativeTime } from "../util";
 import { Copy, FolderOpen } from "lucide-react";
 import { IconButton } from "./IconButton";
@@ -18,12 +18,30 @@ export const AGENT_LABEL: Record<Agent, string> = {
   agy: "agy",
 };
 
-export function resumeCommand(hit: HistoryHit): string {
+export function endpointLabelForHit(hit: HistoryHit, endpoints: Endpoint[]): string | null {
+  if (hit.agent !== "codex" || !hit.provider) return null;
+  const ep = endpoints.find((e) => e.id === hit.provider);
+  if (!ep) return null;
+  const m = hit.model
+    ? ep.models.find((x) => x.model === hit.model)?.label || hit.model
+    : "";
+  return m ? `${ep.label} ${m} (local)` : `${ep.label} (local)`;
+}
+
+export function resumeCommand(hit: HistoryHit, endpoints: Endpoint[] = []): string {
   switch (hit.agent) {
     case "claude":
       return `claude --resume ${hit.id}`;
-    case "codex":
+    case "codex": {
+      if (hit.provider) {
+        const ep = endpoints.find((e) => e.id === hit.provider);
+        if (ep) {
+          const model = hit.model || ep.defaultModel;
+          return `codex -p ${ep.id} -m ${model} resume ${hit.id}`;
+        }
+      }
       return `codex resume ${hit.id}`;
+    }
     case "agy":
       return `agy --conversation ${hit.id}`;
   }
@@ -73,7 +91,7 @@ export async function openConversation(hit: HistoryHit): Promise<string | null> 
   s.setFocusedRole(project.id, "claude");
   if (!(await waitForAlive(pane))) return translate("history.paneNotReady");
 
-  const command = resumeCommand(hit);
+  const command = resumeCommand(hit, useStore.getState().endpoints);
   const occupied = wasRunning || autoStart;
   const busy =
     occupied && !(await confirmDialog(translate("history.confirmType", { command })));
@@ -235,7 +253,9 @@ export function ConversationSearch() {
               onClick={() => void choose(h)}
             >
               <div className="history__head">
-                <span className={`agent agent--${h.agent}`}>{AGENT_LABEL[h.agent]}</span>
+                <span className={`agent agent--${h.agent}`}>
+                  {endpointLabelForHit(h, useStore.getState().endpoints) ?? AGENT_LABEL[h.agent]}
+                </span>
                 <span className="history__title">{highlight(h.title || h.id, terms)}</span>
                 <span className="row__time">{relativeTime(h.updated, t)}</span>
               </div>
@@ -245,10 +265,11 @@ export function ConversationSearch() {
                 <IconButton
                   icon={Copy}
                   size={14}
-                  label={`${t("history.copyCommand")}: ${resumeCommand(h)}`}
+                  label={`${t("history.copyCommand")}: ${resumeCommand(h, useStore.getState().endpoints)}`}
                   onClick={() => {
-                    void writeText(resumeCommand(h));
-                    setMessage(t("history.copied", { command: resumeCommand(h) }));
+                    const cmd = resumeCommand(h, useStore.getState().endpoints);
+                    void writeText(cmd);
+                    setMessage(t("history.copied", { command: cmd }));
                   }}
                 />
                 <IconButton

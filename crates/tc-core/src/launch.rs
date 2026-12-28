@@ -72,13 +72,14 @@ impl ShellKind {
 /// Unicode.
 pub const CLAUDE_EXE_ENV: &str = "TC_CLAUDE_EXE";
 pub const HOOKS_FILE_ENV: &str = "TC_HOOKS_FILE";
+pub const PWSH_INIT_ENV: &str = "TC_PWSH_INIT";
 
 /// cmd.exe init file. ASCII only; `%VAR%` is expanded by cmd in Unicode.
 const INIT_CMD: &str = "@doskey claude=\"%TC_CLAUDE_EXE%\" --settings \"%TC_HOOKS_FILE%\" $*\r\n";
 
-/// PowerShell's `claude` function.
+/// PowerShell's `claude` function plus optional endpoint aliases script.
 const PWSH_INIT: &str =
-    "function global:claude { & $env:TC_CLAUDE_EXE --settings $env:TC_HOOKS_FILE @args }";
+    "function global:claude { & $env:TC_CLAUDE_EXE --settings $env:TC_HOOKS_FILE @args }; if ($env:TC_PWSH_INIT -and (Test-Path $env:TC_PWSH_INIT)) { . $env:TC_PWSH_INIT }";
 
 pub struct Launcher {
     pub data_dir: PathBuf,
@@ -125,6 +126,15 @@ impl Launcher {
 
     /// Writes tc-hooks.json and the shell init files. Call at startup.
     pub fn write_support_files(&self) -> Result<(), String> {
+        self.write_support_files_with_endpoints(&[])
+    }
+
+    /// Writes tc-hooks.json and the shell init files including short aliases
+    /// for configured local LLM endpoints.
+    pub fn write_support_files_with_endpoints(
+        &self,
+        endpoints: &[crate::endpoints::Endpoint],
+    ) -> Result<(), String> {
         let mut hooks = serde_json::Map::new();
         for ev in HOOK_EVENTS {
             hooks.insert(
@@ -138,7 +148,45 @@ impl Launcher {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         // Left over from versions that wrote the paths into a macro file.
         let _ = std::fs::remove_file(dir.join("macros.doskey"));
-        std::fs::write(dir.join("init.cmd"), INIT_CMD).map_err(|e| e.to_string())?;
+
+        let mut cmd_init = String::from(INIT_CMD);
+        let mut ps_init = String::new();
+        for ep in endpoints {
+            if !crate::endpoints::is_safe_alias(&ep.id)
+                || !crate::endpoints::is_safe_model_name(&ep.default_model)
+            {
+                continue;
+            }
+            // Endpoint id -> default model
+            cmd_init.push_str(&format!(
+                "@doskey {}=codex -p {} -m {} $*\r\n",
+                ep.id, ep.id, ep.default_model
+            ));
+            ps_init.push_str(&format!(
+                "function global:{} {{ codex -p {} -m {} @args }}\r\n",
+                ep.id, ep.id, ep.default_model
+            ));
+            // Per-model aliases
+            for m in &ep.models {
+                if m.alias.is_empty()
+                    || m.alias.eq_ignore_ascii_case(&ep.id)
+                    || !crate::endpoints::is_safe_alias(&m.alias)
+                    || !crate::endpoints::is_safe_model_name(&m.model)
+                {
+                    continue;
+                }
+                cmd_init.push_str(&format!(
+                    "@doskey {}=codex -p {} -m {} $*\r\n",
+                    m.alias, ep.id, m.model
+                ));
+                ps_init.push_str(&format!(
+                    "function global:{} {{ codex -p {} -m {} @args }}\r\n",
+                    m.alias, ep.id, m.model
+                ));
+            }
+        }
+        std::fs::write(dir.join("init.cmd"), cmd_init).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("init.ps1"), ps_init).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -198,6 +246,10 @@ impl Launcher {
                 (
                     HOOKS_FILE_ENV.to_string(),
                     self.hooks_path().to_string_lossy().to_string(),
+                ),
+                (
+                    PWSH_INIT_ENV.to_string(),
+                    self.shell_dir().join("init.ps1").to_string_lossy().to_string(),
                 ),
             ],
             env_remove: inherited_session_vars(),

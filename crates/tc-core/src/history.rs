@@ -80,6 +80,12 @@ pub struct Hit {
     pub updated: i64,
     /// Text around the first match of the first search term.
     pub snippet: Option<String>,
+    /// Codex `model_provider` (e.g. a local endpoint id like "glimmer").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Last `turn_context.model` recorded in a Codex conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -137,6 +143,8 @@ struct Parsed {
     title: String,
     body: String,
     updated: i64,
+    provider: Option<String>,
+    model: Option<String>,
 }
 
 struct FileSource {
@@ -165,11 +173,16 @@ impl HistoryIndex {
                updated INTEGER NOT NULL,
                mtime INTEGER NOT NULL,
                size INTEGER NOT NULL,
-               body TEXT NOT NULL
+               body TEXT NOT NULL,
+               provider TEXT,
+               model TEXT
              );
              CREATE INDEX IF NOT EXISTS conv_updated ON conv(updated DESC);",
         )
         .map_err(|e| e.to_string())?;
+        // Migrate existing databases created before local endpoint support.
+        let _ = db.execute("ALTER TABLE conv ADD COLUMN provider TEXT", []);
+        let _ = db.execute("ALTER TABLE conv ADD COLUMN model TEXT", []);
         let count = count_rows(&db);
         Ok(Self {
             db: Mutex::new(db),
@@ -302,9 +315,21 @@ impl HistoryIndex {
             match parsed {
                 Some(p) => {
                     tx.execute(
-                        "INSERT OR REPLACE INTO conv (key, agent, id, cwd, title, updated, mtime, size, body)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                        params![f.key, f.agent.as_str(), p.id, p.cwd, p.title, p.updated, f.mtime, f.size, p.body],
+                        "INSERT OR REPLACE INTO conv (key, agent, id, cwd, title, updated, mtime, size, body, provider, model)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        params![
+                            f.key,
+                            f.agent.as_str(),
+                            p.id,
+                            p.cwd,
+                            p.title,
+                            p.updated,
+                            f.mtime,
+                            f.size,
+                            p.body,
+                            p.provider,
+                            p.model
+                        ],
                     )
                     .map_err(|e| e.to_string())?;
                 }
@@ -400,7 +425,7 @@ impl HistoryIndex {
             "SELECT agent, id, cwd, title, updated, \
              CASE WHEN ?1 = '' THEN NULL ELSE \
                substr(body, max(1, instr(lower(body), lower(?1)) - 60), 220) END, \
-             instr(lower(body), lower(?1)) \
+             instr(lower(body), lower(?1)), provider, model \
              FROM conv WHERE id != ''",
         );
         let mut args: Vec<String> = vec![terms.first().cloned().unwrap_or_default()];
@@ -430,12 +455,14 @@ impl HistoryIndex {
                     } else {
                         None
                     },
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
         Ok(rows
             .flatten()
-            .filter_map(|(agent, id, cwd, title, updated, snippet)| {
+            .filter_map(|(agent, id, cwd, title, updated, snippet, provider, model)| {
                 Some(Hit {
                     agent: Agent::parse(&agent)?,
                     id,
@@ -443,6 +470,8 @@ impl HistoryIndex {
                     title,
                     updated,
                     snippet: snippet.map(|s| tidy_snippet(&s)),
+                    provider,
+                    model,
                 })
             })
             .collect())
@@ -619,6 +648,8 @@ fn parse_claude(path: &Path) -> Option<Parsed> {
         title: if ai_title.is_empty() { first_prompt } else { ai_title },
         body,
         updated: mtime_ms(&meta),
+        provider: None,
+        model: None,
     })
 }
 
@@ -654,6 +685,8 @@ fn parse_codex(path: &Path, titles: &HashMap<String, String>) -> Option<Parsed> 
     };
     let mut id = String::new();
     let mut cwd = String::new();
+    let mut provider: Option<String> = None;
+    let mut model: Option<String> = None;
     let mut first_prompt = String::new();
     let mut body = String::new();
 
@@ -670,6 +703,23 @@ fn parse_codex(path: &Path, titles: &HashMap<String, String>) -> Option<Parsed> 
             }
             id = p.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string();
             cwd = strip_verbatim(p.get("cwd").and_then(|x| x.as_str()).unwrap_or_default());
+            provider = p
+                .get("model_provider")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            continue;
+        }
+        if line.contains("\"turn_context\"") && line.contains("\"model\"") {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if v.get("type").and_then(|t| t.as_str()) == Some("turn_context") {
+                    if let Some(m) = v.pointer("/payload/model").and_then(|x| x.as_str()) {
+                        if !m.is_empty() {
+                            model = Some(m.to_string());
+                        }
+                    }
+                }
+            }
             continue;
         }
         if !line.contains("\"response_item\"") || !line.contains("\"message\"") {
@@ -706,6 +756,8 @@ fn parse_codex(path: &Path, titles: &HashMap<String, String>) -> Option<Parsed> 
         title,
         body,
         updated: mtime_ms(&meta),
+        provider,
+        model,
     })
 }
 
@@ -871,8 +923,8 @@ fn codex_sessions_dir() -> Option<PathBuf> {
 }
 
 /// Reads the `session_meta` header of a Codex `.jsonl` transcript, returning
-/// `(session_id, cwd)` for non-subagent sessions.
-fn codex_session_meta(path: &Path) -> Option<(String, String)> {
+/// `(session_id, cwd, model_provider)` for non-subagent sessions.
+fn codex_session_meta_full(path: &Path) -> Option<(String, String, Option<String>)> {
     let f = std::fs::File::open(path).ok()?;
     let mut r = BufReader::new(f);
     let mut line = String::new();
@@ -891,11 +943,177 @@ fn codex_session_meta(path: &Path) -> Option<(String, String)> {
         }
         let id = p.get("id").and_then(|x| x.as_str())?.to_string();
         let cwd = strip_verbatim(p.get("cwd").and_then(|x| x.as_str())?);
+        let provider = p
+            .get("model_provider")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if !id.is_empty() && !cwd.is_empty() {
-            return Some((id, cwd));
+            return Some((id, cwd, provider));
         }
     }
     None
+}
+
+fn codex_session_meta(path: &Path) -> Option<(String, String)> {
+    let (id, cwd, _) = codex_session_meta_full(path)?;
+    Some((id, cwd))
+}
+
+/// Reads the last `turn_context.model` from a Codex `.jsonl` file, scanning
+/// from near the tail when the file is large.
+fn codex_last_model_in_jsonl(path: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    const TAIL_WINDOW: u64 = 512 * 1024;
+    let skip_first = if len > TAIL_WINDOW {
+        f.seek(SeekFrom::Start(len - TAIL_WINDOW)).ok()?;
+        true
+    } else {
+        false
+    };
+    let mut r = BufReader::new(f);
+    let mut line = String::new();
+    if skip_first {
+        let _ = r.read_line(&mut line);
+    }
+    let mut last_model: Option<String> = None;
+    loop {
+        line.clear();
+        match r.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if !line.contains("\"turn_context\"") || !line.contains("\"model\"") {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("turn_context") {
+                        if let Some(m) = v.pointer("/payload/model").and_then(|x| x.as_str()) {
+                            if !m.is_empty() {
+                                last_model = Some(m.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    last_model
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexResumeInfo {
+    pub id: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub updated: i64,
+}
+
+/// Looks up `(model_provider, last_model)` for a Codex conversation by id.
+pub fn codex_conversation_meta(conversation_id: &str) -> Option<(Option<String>, Option<String>)> {
+    if !is_safe_id(conversation_id) {
+        return None;
+    }
+    let dir = codex_sessions_dir()?;
+    codex_conversation_meta_in(&dir, conversation_id)
+}
+
+fn find_codex_file_by_id(dir: &Path, id: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for e in entries.flatten() {
+        let path = e.path();
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            if let Some(found) = find_codex_file_by_id(&path, id) {
+                return Some(found);
+            }
+        } else if ft.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| {
+                    n.contains(id) && (n.ends_with(".jsonl") || n.ends_with(".jsonl.zst"))
+                })
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn codex_conversation_meta_in(
+    sessions_dir: &Path,
+    conversation_id: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let path = find_codex_file_by_id(sessions_dir, conversation_id)?;
+    if path.extension().is_some_and(|e| e == "zst") {
+        let p = parse_codex(&path, &HashMap::new())?;
+        return Some((p.provider, p.model));
+    }
+    let (_, _, provider) = codex_session_meta_full(&path)?;
+    let model = codex_last_model_in_jsonl(&path);
+    Some((provider, model))
+}
+
+/// Latest Codex conversations for `cwd`, separated into:
+/// - one latest cloud Codex conversation (provider not in `endpoint_ids`)
+/// - one latest conversation per configured local endpoint id
+pub fn latest_codex_conversations_info(
+    cwd: &str,
+    endpoint_ids: &[String],
+) -> Vec<CodexResumeInfo> {
+    let Some(dir) = codex_sessions_dir() else {
+        return Vec::new();
+    };
+    latest_codex_conversations_info_in(&dir, cwd, endpoint_ids)
+}
+
+fn latest_codex_conversations_info_in(
+    sessions_dir: &Path,
+    cwd: &str,
+    endpoint_ids: &[String],
+) -> Vec<CodexResumeInfo> {
+    let target = normalize_folder(cwd);
+    if target.is_empty() || !sessions_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    collect_codex_jsonl(sessions_dir, &mut files);
+    files.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
+
+    let known: std::collections::HashSet<&str> = endpoint_ids.iter().map(String::as_str).collect();
+    let mut seen_buckets: std::collections::HashSet<Option<String>> =
+        std::collections::HashSet::new();
+    let want_buckets = 1 + known.len();
+    let mut out = Vec::new();
+
+    for (mtime, path) in files {
+        let Some((id, file_cwd, provider)) = codex_session_meta_full(&path) else {
+            continue;
+        };
+        if !is_safe_id(&id) || normalize_folder(&file_cwd) != target {
+            continue;
+        }
+        let bucket = provider
+            .as_deref()
+            .filter(|p| known.contains(p))
+            .map(str::to_string);
+        if !seen_buckets.insert(bucket.clone()) {
+            continue;
+        }
+        let model = codex_last_model_in_jsonl(&path);
+        out.push(CodexResumeInfo {
+            id,
+            provider: bucket,
+            model,
+            updated: mtime,
+        });
+        if seen_buckets.len() >= want_buckets {
+            break;
+        }
+    }
+    out
 }
 
 fn collect_codex_jsonl(dir: &Path, out: &mut Vec<(i64, PathBuf)>) {

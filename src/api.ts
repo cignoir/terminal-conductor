@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   Agent,
+  Endpoint,
   GitInfo,
   HistoryHit,
   HistoryProgress,
@@ -19,6 +20,7 @@ export type InitData = {
   settings: unknown;
   notes: unknown;
   sessions: Record<string, SessionInfo>;
+  endpoints: Endpoint[];
 };
 
 export type AttachResult = { attachId: number; replayed: number; alive: boolean };
@@ -40,6 +42,14 @@ export const api = {
     invoke<void>("claude_launch", { paneId, cwd, mode }),
   claudeResumeInfo: (paneId: string, cwd: string) =>
     invoke<ResumeInfo>("claude_resume_info", { paneId, cwd }),
+  endpointsSave: (endpoints: Endpoint[]) =>
+    invoke<Endpoint[]>("endpoints_save", { endpoints }),
+  endpointLaunch: (
+    paneId: string,
+    endpointId: string,
+    model?: string,
+    resumeId?: string,
+  ) => invoke<void>("endpoint_launch", { paneId, endpointId, model, resumeId }),
   attach: (paneId: string, channel: Channel<ArrayBuffer>) =>
     invoke<AttachResult>("pane_attach", { paneId, channel }),
   detach: (paneId: string, attachId: number) =>

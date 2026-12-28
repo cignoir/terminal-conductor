@@ -37,7 +37,7 @@ Windows 用のターミナルアプリです。数十のプロジェクトで [C
 
 - 状態表示には Claude Code の [hooks](https://code.claude.com/docs/en/hooks) を使います。hook の設定は、アプリが Claude を起動するたびに `claude --settings <アプリのデータフォルダ>\tc-hooks.json` で渡します。**`~/.claude/settings.json` は書き換えません**。ユーザー設定の hook もそのまま動きます。
 - 各ペインのシェルでは、`claude` が `--settings` 付きで動くようにエイリアスを定義しています（cmd は doskey、PowerShell は関数）。どちらのペインで手で `claude` と打っても状態が表示されます。
-- **Codex CLI と Antigravity CLI** は、OSC 7501（`ESC ] 7501 ; state=working:app=codex BEL`）でターミナルに状態を送ります。アプリはこれをペインの出力から読むので、これらのツールの設定は一切触りません。Antigravity CLI は対応していると判定したターミナルにしか送らないため、ペインには `AGY_CLI_OSC7501=on` を設定しています。動作確認は Codex CLI 0.167.2 と Antigravity CLI 1.5.6 で行いました。自動起動と「再開する」ボタンは Claude Code だけです。ほかのツールの会話は、会話の検索から再開できます。
+- **Codex CLI と Antigravity CLI** は、OSC 7501（`ESC ] 7501 ; state=working:app=codex BEL`）でターミナルに状態を送ります。アプリはこれをペインの出力から読み取り、`~/.codex/config.toml` や Antigravity の設定ファイルは書き換えません。設定画面でローカルLLMの接続先を登録した場合に限り、接続先ごとの別ファイル（`~/.codex/<id>.config.toml`）のみを書き出します（既存の手動ファイルは上書きしません）。Antigravity CLI は対応していると判定したターミナルにしか送らないため、ペインには `AGY_CLI_OSC7501=on` を設定しています。再開バーは Claude Code・Codex CLI（ローカル接続先を含む）・Antigravity CLI に対応しています。
 - hook から届くのは、イベント名、セッション ID、Claude の最後の返答などです。これらは同じユーザーだけが書き込める named pipe でアプリに渡り、アプリのデータフォルダにだけ保存されます。外部には送りません。
 - 外部と通信するのは、更新の確認（GitHub）と、ボタンを押したときの要約の生成（`claude -p`。Claude Code 自身の通信）だけです。
 

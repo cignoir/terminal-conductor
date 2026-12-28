@@ -104,10 +104,44 @@ export type LaunchMode = "resume" | "resumeOrContinue" | "continue" | "new";
 
 export type Agent = "claude" | "codex" | "agy";
 
+export type EndpointModel = {
+  model: string;
+  label: string;
+  alias: string;
+};
+
+export type ServerConfig =
+  | { kind: "none" }
+  | { kind: "llama-router"; start: string };
+
+export type Endpoint = {
+  id: string;
+  label: string;
+  baseUrl: string;
+  contextWindow: number;
+  reasoningEffort?: string;
+  models: EndpointModel[];
+  defaultModel: string;
+  server: ServerConfig;
+};
+
+export type EndpointProgress = {
+  paneId: string;
+  endpointId: string;
+  label: string;
+  model: string;
+  stage: "starting" | "loading" | "ready" | "error";
+  elapsedSecs: number;
+  error?: string;
+};
+
 export type ResumeOption = {
   agent: Agent;
   id: string | null;
   updated: number;
+  provider?: string;
+  model?: string;
+  label?: string;
 };
 
 export type ResumeInfo = {
@@ -123,6 +157,8 @@ export type HistoryHit = {
   title: string;
   updated: number;
   snippet: string | null;
+  provider?: string;
+  model?: string;
 };
 
 export type HistoryProgress = {

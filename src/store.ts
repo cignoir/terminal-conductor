@@ -6,6 +6,8 @@ import type { MenuState } from "./components/ContextMenu";
 import type { RemoteView } from "./remote";
 import {
   type ClaudeStatus,
+  type Endpoint,
+  type EndpointProgress,
   type GitInfo,
   type ImageItem,
   type PaneRole,
@@ -86,6 +88,14 @@ type State = {
   closePrompt: boolean;
   /** Remote control state from the backend (see remote.ts). */
   remote: RemoteView | null;
+  /** Configured local LLM endpoints (Codex profiles). */
+  endpoints: Endpoint[];
+  /** Per-endpoint last chosen model id (persisted in localStorage). */
+  endpointSelectedModel: Record<string, string>;
+  /** Server startup / model loading progress per pane. */
+  endpointProgress: Record<string, EndpointProgress | null>;
+  /** Active local endpoint display label per pane (e.g. "glimmer Q4 (local)"). */
+  paneEndpoint: Record<string, string | null>;
 };
 
 type Actions = {
@@ -95,6 +105,10 @@ type Actions = {
   removeProject: (id: string) => void;
   toggleGroupByTag: () => void;
   toggleGroupCollapsed: (group: string) => void;
+  setEndpoints: (endpoints: Endpoint[]) => void;
+  setEndpointSelectedModel: (endpointId: string, model: string) => void;
+  applyEndpointProgress: (p: EndpointProgress) => void;
+  clearEndpointProgress: (paneId: string) => void;
   openProject: (id: string) => void;
   closeProject: (id: string) => void;
   activate: (id: string) => void;
@@ -243,8 +257,49 @@ export const useStore = create<Store>((set, get) => ({
   lightbox: null,
   closePrompt: false,
   remote: null,
+  endpoints: [],
+  endpointSelectedModel: (() => {
+    try {
+      return JSON.parse(localStorage.getItem("tc.endpointModels") ?? "{}") as Record<string, string>;
+    } catch {
+      return {};
+    }
+  })(),
+  endpointProgress: {},
+  paneEndpoint: {},
 
   set: (patch) => set(patch),
+
+  setEndpoints: (endpoints) => set({ endpoints }),
+
+  setEndpointSelectedModel: (endpointId, model) =>
+    set((s) => {
+      const next = { ...s.endpointSelectedModel, [endpointId]: model };
+      try {
+        localStorage.setItem("tc.endpointModels", JSON.stringify(next));
+      } catch {
+        /* ignore storage quota errors */
+      }
+      return { endpointSelectedModel: next };
+    }),
+
+  applyEndpointProgress: (p) =>
+    set((s) => {
+      if (p.stage === "ready") {
+        return {
+          endpointProgress: { ...s.endpointProgress, [p.paneId]: null },
+          paneEndpoint: { ...s.paneEndpoint, [p.paneId]: p.label },
+        };
+      }
+      return {
+        endpointProgress: { ...s.endpointProgress, [p.paneId]: p },
+      };
+    }),
+
+  clearEndpointProgress: (pid) =>
+    set((s) => ({
+      endpointProgress: { ...s.endpointProgress, [pid]: null },
+    })),
 
   init: async () => {
     const d = await api.init();
@@ -254,6 +309,7 @@ export const useStore = create<Store>((set, get) => ({
     const ids = new Set(projects.map((p) => p.id));
     const ws = (d.workspace as Workspace | null) ?? { openProjectIds: [] };
     const workspace: Workspace = {
+      ...ws,
       openProjectIds: (ws.openProjectIds ?? []).filter((id) => ids.has(id)),
       activeProjectId:
         ws.activeProjectId && ids.has(ws.activeProjectId)
@@ -273,6 +329,7 @@ export const useStore = create<Store>((set, get) => ({
       settings: { ...DEFAULT_SETTINGS, ...((d.settings as object) ?? {}) },
       sessions: d.sessions ?? {},
       notes: readNotes(d.notes),
+      endpoints: d.endpoints ?? [],
       alive,
     });
   },
@@ -426,6 +483,8 @@ export const useStore = create<Store>((set, get) => ({
   markExit: (pid) =>
     set((s) => ({
       alive: { ...s.alive, [pid]: false },
+      paneEndpoint: { ...s.paneEndpoint, [pid]: null },
+      endpointProgress: { ...s.endpointProgress, [pid]: null },
       status: s.status[pid]
         ? { ...s.status, [pid]: "exited" as ClaudeStatus }
         : s.status,

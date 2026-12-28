@@ -12,6 +12,10 @@ use tc_core::launch::{
     Launcher, ShellKind, claude_continue_line, claude_start_line, folder_has_transcripts,
     transcript_exists,
 };
+use tc_core::endpoints::{
+    Endpoint, ServerManager, codex_resume_line, codex_start_line, sync_codex_profiles,
+    validate_endpoints,
+};
 use tc_core::history::{Agent, HistoryIndex, Hit, Progress, Sources, is_safe_id};
 use tc_core::images::{ImageItem, ImageRegistry};
 use tc_core::pty::{PaneEvents, PtyManager};
@@ -35,6 +39,10 @@ struct AppState {
     /// Working folder each pane was started in, for looking up Antigravity
     /// transcripts on OSC 7501 status updates.
     pane_cwds: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    /// Configured local LLM endpoints (Codex profiles).
+    endpoints: Arc<Mutex<Vec<Endpoint>>>,
+    /// Local LLM servers started by Terminal Conductor (stopped on exit).
+    servers: Arc<ServerManager>,
     remote: Arc<remote::Remote>,
 }
 
@@ -318,6 +326,21 @@ struct InitData {
     settings: Value,
     notes: Value,
     sessions: std::collections::HashMap<String, SessionInfo>,
+    endpoints: Vec<Endpoint>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EndpointProgress {
+    pane_id: String,
+    endpoint_id: String,
+    label: String,
+    model: String,
+    /// "starting" | "loading" | "ready" | "error"
+    stage: String,
+    elapsed_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 fn file(state: &AppState, name: &str) -> PathBuf {
@@ -338,6 +361,7 @@ fn app_init(state: State<'_, AppState>) -> InitData {
         settings: load_json(&file(&state, "settings.json")).unwrap_or(Value::Null),
         notes: load_json(&file(&state, "notes.json")).unwrap_or(Value::Null),
         sessions: state.sessions.lock().map.clone(),
+        endpoints: state.endpoints.lock().clone(),
     }
 }
 
@@ -453,6 +477,15 @@ struct ResumeOption {
     id: Option<String>,
     /// Unix millis of the conversation's last activity (used for ordering).
     updated: i64,
+    /// Local endpoint id when this is a local-LLM Codex conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    /// Model name recorded in the conversation (for local Codex).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// Human-readable label for local endpoints (e.g. "glimmer Q4 (local)").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -485,6 +518,9 @@ fn claude_resume_info(state: State<'_, AppState>, pane_id: String, cwd: String) 
             agent: "claude",
             id: session_id.clone(),
             updated,
+            provider: None,
+            model: None,
+            label: None,
         });
     }
     if let Some((id, updated)) = tc_core::history::latest_agy_conversation_info(&cwd) {
@@ -492,13 +528,27 @@ fn claude_resume_info(state: State<'_, AppState>, pane_id: String, cwd: String) 
             agent: "agy",
             id: Some(id),
             updated,
+            provider: None,
+            model: None,
+            label: None,
         });
     }
-    if let Some((id, updated)) = tc_core::history::latest_codex_conversation_info(&cwd) {
+    let endpoints = state.endpoints.lock().clone();
+    let ep_ids: Vec<String> = endpoints.iter().map(|e| e.id.clone()).collect();
+    for c in tc_core::history::latest_codex_conversations_info(&cwd, &ep_ids) {
+        let label = c.provider.as_deref().and_then(|prov| {
+            endpoints
+                .iter()
+                .find(|e| e.id == prov)
+                .map(|ep| ep.display_for(c.model.as_deref()))
+        });
         options.push(ResumeOption {
             agent: "codex",
-            id: Some(id),
-            updated,
+            id: Some(c.id),
+            updated: c.updated,
+            provider: c.provider,
+            model: c.model,
+            label,
         });
     }
     options.sort_unstable_by_key(|o| std::cmp::Reverse(o.updated));
@@ -508,6 +558,100 @@ fn claude_resume_info(state: State<'_, AppState>, pane_id: String, cwd: String) 
         can_continue,
         options,
     }
+}
+
+/// Validates and saves local LLM endpoints, writes `~/.codex/<id>.config.toml`
+/// for each, and updates shell alias init files.
+#[tauri::command]
+fn endpoints_save(state: State<'_, AppState>, endpoints: Vec<Endpoint>) -> Result<Vec<Endpoint>, String> {
+    validate_endpoints(&endpoints)?;
+    let prev = state.endpoints.lock().clone();
+    sync_codex_profiles(&prev, &endpoints)?;
+    save_json(&file(&state, "endpoints.json"), &endpoints)?;
+    state.launcher.write_support_files_with_endpoints(&endpoints)?;
+    *state.endpoints.lock() = endpoints.clone();
+    Ok(endpoints)
+}
+
+/// Prepares a local LLM server (starting and loading the model if needed) on a
+/// background thread, reporting progress via `endpoint-progress` events, then
+/// types the Codex launch or resume command into `pane_id`.
+fn start_endpoint_in_pane(
+    app: AppHandle,
+    servers: Arc<ServerManager>,
+    pane_id: String,
+    ep: Endpoint,
+    model: String,
+    cmd_line: String,
+) {
+    let label = ep.display_for(Some(&model));
+    let _ = std::thread::Builder::new()
+        .name("endpoint-prepare".into())
+        .spawn(move || {
+            let emit = |stage: &str, elapsed_secs: u64, error: Option<String>| {
+                let _ = app.emit(
+                    "endpoint-progress",
+                    EndpointProgress {
+                        pane_id: pane_id.clone(),
+                        endpoint_id: ep.id.clone(),
+                        label: label.clone(),
+                        model: model.clone(),
+                        stage: stage.to_string(),
+                        elapsed_secs,
+                        error,
+                    },
+                );
+            };
+            match servers.prepare(&ep, &model, |stage, elapsed| emit(stage, elapsed, None)) {
+                Ok(()) => {
+                    if let Some(state) = app.try_state::<AppState>()
+                        && let Err(e) = state.pty.write(&pane_id, cmd_line.as_bytes())
+                    {
+                        emit("error", 0, Some(e));
+                        return;
+                    }
+                    emit("ready", 0, None);
+                }
+                Err(e) => emit("error", 0, Some(e)),
+            }
+        });
+}
+
+#[tauri::command]
+fn endpoint_launch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: String,
+    endpoint_id: String,
+    model: Option<String>,
+    resume_id: Option<String>,
+) -> Result<(), String> {
+    state.remote.check_user_write(&pane_id)?;
+    let endpoints = state.endpoints.lock().clone();
+    let ep = endpoints
+        .iter()
+        .find(|e| e.id == endpoint_id)
+        .cloned()
+        .ok_or_else(|| format!("Unknown endpoint: {endpoint_id}"))?;
+    let chosen_model = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ep.default_model)
+        .to_string();
+    let cmd_line = match resume_id.as_deref() {
+        Some(cid) => codex_resume_line(cid, Some(&ep.id), Some(&chosen_model), &endpoints)?,
+        None => codex_start_line(&ep.id, &chosen_model)?,
+    };
+    start_endpoint_in_pane(
+        app,
+        state.servers.clone(),
+        pane_id,
+        ep,
+        chosen_model,
+        cmd_line,
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -782,6 +926,7 @@ fn history_delete(state: State<'_, AppState>) -> Result<(), String> {
 /// session, so the pane's automatic start resumes it.
 #[tauri::command]
 fn conversation_resume(
+    app: AppHandle,
     state: State<'_, AppState>,
     pane_id: String,
     agent: String,
@@ -803,6 +948,26 @@ fn conversation_resume(
         return Ok(());
     }
     state.remote.check_user_write(&pane_id)?;
+    if agent == Agent::Codex {
+        let endpoints = state.endpoints.lock().clone();
+        if let Some((Some(provider), model)) = tc_core::history::codex_conversation_meta(&id)
+            && let Some(ep) = endpoints.iter().find(|e| e.id == provider).cloned()
+        {
+            let chosen = model
+                .filter(|m| tc_core::endpoints::is_safe_model_name(m))
+                .unwrap_or_else(|| ep.default_model.clone());
+            let cmd_line = codex_resume_line(&id, Some(&ep.id), Some(&chosen), &endpoints)?;
+            start_endpoint_in_pane(
+                app,
+                state.servers.clone(),
+                pane_id,
+                ep,
+                chosen,
+                cmd_line,
+            );
+            return Ok(());
+        }
+    }
     state.pty.write(&pane_id, agent.resume_line(&id).as_bytes())
 }
 
@@ -1092,6 +1257,7 @@ fn shutdown_gracefully(state: &AppState) {
     stop_panes(state, &panes);
     state.sessions.lock().save();
     state.pty.kill_all();
+    state.servers.kill_all();
 }
 
 /// Sends Ctrl+C twice (Claude Code exits on a double Ctrl+C), waits briefly,
@@ -1146,8 +1312,15 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             let exe = std::env::current_exe()?;
             let launcher = Launcher::new(data_dir.clone(), exe);
-            if let Err(e) = launcher.write_support_files() {
+            let loaded_endpoints: Vec<Endpoint> =
+                load_json(&data_dir.join("endpoints.json")).unwrap_or_default();
+            if let Err(e) = launcher.write_support_files_with_endpoints(&loaded_endpoints) {
                 eprintln!("failed to write support files: {e}");
+            }
+            if !loaded_endpoints.is_empty()
+                && let Err(e) = sync_codex_profiles(&[], &loaded_endpoints)
+            {
+                eprintln!("failed to sync codex profiles: {e}");
             }
             let sessions = Arc::new(Mutex::new(SessionStore::open(
                 data_dir.join("sessions.json"),
@@ -1155,6 +1328,8 @@ pub fn run() {
             let handle = app.handle().clone();
             let images = Arc::new(Mutex::new(ImageRegistry::default()));
             let pane_cwds = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let endpoints = Arc::new(Mutex::new(loaded_endpoints));
+            let servers = Arc::new(ServerManager::default());
             let remote = remote::Remote::new(data_dir.clone());
             let image_scans = ImageScans::start(handle.clone(), images.clone());
             {
@@ -1180,6 +1355,8 @@ pub fn run() {
                 images,
                 image_scans,
                 pane_cwds,
+                endpoints,
+                servers,
                 remote: remote.clone(),
             });
             remote.start_ticker(handle);
@@ -1204,6 +1381,7 @@ pub fn run() {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
                     state.sessions.lock().save();
                     state.pty.kill_all();
+                    state.servers.kill_all();
                 }
             }
             _ => {}
@@ -1217,6 +1395,8 @@ pub fn run() {
             pane_ensure,
             claude_launch,
             claude_resume_info,
+            endpoints_save,
+            endpoint_launch,
             history_refresh,
             history_search,
             history_delete,
