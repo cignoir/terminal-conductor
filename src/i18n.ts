@@ -267,6 +267,7 @@ const en = {
   "settings.tabGeneral": "General",
   "settings.tabEndpoints": "Local LLM",
   "settings.tabHistory": "Search",
+  "settings.tabMessaging": "Messaging",
   "settings.tabRemote": "Remote",
   "settings.tabUpdates": "Updates",
   "settings.sectionAppearance": "Appearance",
@@ -304,6 +305,26 @@ const en = {
   "settings.historyDeleted": "Deleted.",
   "settings.claudeMissing": "Not found (check PATH)",
   "settings.dataDir": "Data folder",
+
+  // Session messaging setup
+  "messaging.title": "Session messaging setup",
+  "messaging.hint":
+    "Install the shared skill and register Terminal Conductor's built-in MCP server so AI sessions on this PC can send queued messages to each other by project name.",
+  "messaging.setupAll": "Set up all",
+  "messaging.refresh": "Refresh",
+  "messaging.skillsTitle": "Shared skill (SKILL.md)",
+  "messaging.installSkills": "Install all skills",
+  "messaging.mcpTitle": "Built-in MCP server",
+  "messaging.installMcp": "Register all MCP",
+  "messaging.mcpHint":
+    "Only the 'terminal-conductor' entry is added or updated; existing settings and other MCP servers are preserved. Restart running AI sessions to pick up new MCP tools.",
+  "messaging.state.installed": "Configured",
+  "messaging.state.outdated": "Update available",
+  "messaging.state.missing": "Not set",
+  "messaging.action.install": "Set up",
+  "messaging.action.update": "Update",
+  "messaging.action.reinstall": "Re-apply",
+  "messaging.applied": "Updated session messaging setup.",
 
   // Update panel
   "update.title": "Updates",
@@ -616,6 +637,7 @@ const ja: Record<MessageKey, string> = {
   "settings.tabGeneral": "一般",
   "settings.tabEndpoints": "ローカルLLM",
   "settings.tabHistory": "会話の検索",
+  "settings.tabMessaging": "メッセージ連携",
   "settings.tabRemote": "リモート操作",
   "settings.tabUpdates": "アップデート",
   "settings.sectionAppearance": "表示",
@@ -652,6 +674,25 @@ const ja: Record<MessageKey, string> = {
   "settings.historyDeleted": "削除しました。",
   "settings.claudeMissing": "見つかりません（PATH を確認してください）",
   "settings.dataDir": "データの保存先",
+
+  "messaging.title": "セッション間メッセージングのセットアップ",
+  "messaging.hint":
+    "この PC 上のセッション同士がプロジェクト名指定でキュー付きメッセージを送受信できるよう、共有スキルの配置と内蔵 MCP サーバーの登録を行います。",
+  "messaging.setupAll": "まとめてセットアップ",
+  "messaging.refresh": "再確認",
+  "messaging.skillsTitle": "共有スキル（SKILL.md）",
+  "messaging.installSkills": "スキルを一括配置",
+  "messaging.mcpTitle": "内蔵 MCP サーバー登録",
+  "messaging.installMcp": "MCPを一括登録",
+  "messaging.mcpHint":
+    "既存の設定や他の MCP サーバーは保持したまま、terminal-conductor の項目のみを追記・更新します（起動中の AI セッションは再起動後に反映されます）。",
+  "messaging.state.installed": "設定済み",
+  "messaging.state.outdated": "更新あり",
+  "messaging.state.missing": "未設定",
+  "messaging.action.install": "設定する",
+  "messaging.action.update": "更新",
+  "messaging.action.reinstall": "再適用",
+  "messaging.applied": "メッセージ連携のセットアップを更新しました。",
 
   "update.title": "アップデート",
   "update.current": "現在 v{version}",

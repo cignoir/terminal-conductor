@@ -38,10 +38,9 @@ export function UpdatePanel() {
   })();
 
   const canCheck =
-    phase.status === "idle" ||
-    phase.status === "uptodate" ||
-    phase.status === "error" ||
-    phase.status === "dev";
+    phase.status !== "checking" &&
+    phase.status !== "downloading" &&
+    phase.status !== "installing";
   const showNotes =
     !!phase.notes &&
     (phase.status === "available" || phase.status === "ready" || phase.status === "downloading");

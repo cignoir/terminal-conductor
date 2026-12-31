@@ -98,6 +98,12 @@ What the client can and can't do:
 | `GET /sessions/{id}/media` | The project's media panel: `id`, `kind` (image, video, audio, html), `name`, `path`, `size`, `modified`, `foundAt` (allowed panes, while an AI runs) |
 | `GET /sessions/{id}/media/{mediaId}` | An image from that list, as is; `?size=thumb` for a thumbnail. Other kinds are refused (415) |
 | `GET /sessions/{id}/output?since=n` | Raw output from byte `n` (base64, with `start`, `end`, `truncated`; allowed panes, while an AI runs). It may include what the pane showed before the AI started |
+| `POST /sessions/{idOrName}/messages` | Queue a message `{"text": "…", "from": "…"}` for push delivery once the target AI becomes `idle`/`done` |
+| `GET /sessions/{idOrName}/messages` | List messages (`?unread=1` or `?status=unread\|queued\|delivered\|acked\|all`) and `unreadCount` |
+| `POST /sessions/{idOrName}/messages/{msgId}/ack` | Mark a message as `acked` (or `POST /sessions/{idOrName}/messages/ack` with `{"all": true}`) |
+| `GET /messages/{msgId}` | Delivery / ack status of a queued message |
+
+`{id}` / `{idOrName}` accepts either a `paneId` (`<uuid>:claude`) or a project name. Local panes on the same PC can also talk to each other directly without Tailscale using the built-in stdio MCP server (`terminal-conductor.exe mcp`) or the `tc-msg` shell command (install the shared skill and register MCP in one click from **Settings → Messaging**; see [`skills/conductor-messaging/SKILL.md`](skills/conductor-messaging/SKILL.md)).
 
 Every lock, release and input, and every refused request (wrong token included), is written to `remote-log.jsonl` next to the settings. **Stop everything** in the Remote tab ends all holds and stops listening.
 
@@ -132,6 +138,7 @@ Stored in `%APPDATA%\io.github.cignoir.terminal-conductor\`:
 | `settings.json` | Settings |
 | `sessions.json` | Each pane's Claude session id and last reply |
 | `remote.json` | Remote control settings (the token is kept as a hash) |
+| `messages.json` | Persistent session-to-session message queue and unread state |
 | `remote-log.jsonl` | Every remote control request |
 | `tc-hooks.json` | Hook settings passed with `claude --settings` (rewritten at every start) |
 | `shell/` | Shell init files that define the `claude` alias (rewritten at every start) |

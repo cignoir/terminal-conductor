@@ -7,6 +7,7 @@ import type {
   HistoryProgress,
   ImageItem,
   LaunchMode,
+  MessagingSetupView,
   ResumeInfo,
   SessionInfo,
   ShellName,
@@ -73,6 +74,9 @@ export const api = {
     invoke<void>("conversation_resume", { paneId, agent, id, typeLine }),
   pathExists: (path: string) => invoke<boolean>("path_exists", { path }),
   clipboardFiles: () => invoke<string[]>("clipboard_files"),
+  messagingSetupState: () => invoke<MessagingSetupView>("messaging_setup_state"),
+  messagingSetupApply: (targets: string[]) =>
+    invoke<MessagingSetupView>("messaging_setup_apply", { targets }),
   hideToTray: (tooltip: string, showLabel: string, quitLabel: string) =>
     invoke<void>("app_hide_to_tray", { tooltip, showLabel, quitLabel }),
   quit: () => invoke<void>("app_quit"),

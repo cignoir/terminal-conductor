@@ -3,14 +3,23 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { PROJECT_COLORS, flushDocuments, folderName, shellDirOf, useStore } from "../store";
-import type { CloseAction, Endpoint, EndpointModel, Project, ServerConfig, ShellName } from "../types";
+import type {
+  CloseAction,
+  Endpoint,
+  EndpointModel,
+  MessagingSetupView,
+  Project,
+  ServerConfig,
+  SetupTargetStatus,
+  ShellName,
+} from "../types";
 import { applySettingsToAll } from "../terminal/cache";
 import { confirmDialog } from "../confirm";
 import { UpdatePanel } from "./UpdatePanel";
 import { updateNeedsAttention, useUpdater } from "../updater";
 import { type RemoteConfig, listenText, remoteApi } from "../remote";
 import { LANGUAGES, useT, type LanguageSetting, type MessageKey } from "../i18n";
-import { Cpu, Download, RadioTower, SlidersHorizontal, TextSearch } from "lucide-react";
+import { Cpu, Download, RadioTower, Send, SlidersHorizontal, TextSearch } from "lucide-react";
 
 function Modal({
   title,
@@ -811,7 +820,138 @@ function EndpointSettings() {
   );
 }
 
-type SettingsTab = "general" | "endpoints" | "history" | "remote" | "updates";
+type SettingsTab = "general" | "endpoints" | "history" | "messaging" | "remote" | "updates";
+
+function MessagingSettings({
+  setup,
+  onChange,
+}: {
+  setup: MessagingSetupView | null;
+  onChange: (next: MessagingSetupView) => void;
+}) {
+  const t = useT();
+  const set = useStore((s) => s.set);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      onChange(await api.messagingSetupState());
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const apply = async (targets: string[]) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await api.messagingSetupApply(targets);
+      onChange(next);
+      set({ notice: t("messaging.applied") });
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const renderRow = (item: SetupTargetStatus) => {
+    const actionLabel =
+      item.state === "missing"
+        ? t("messaging.action.install")
+        : item.state === "outdated"
+          ? t("messaging.action.update")
+          : t("messaging.action.reinstall");
+    return (
+      <li key={item.id} className="endpoints__item">
+        <div className="endpoints__info">
+          <div className="setup-item__title">
+            <strong>{item.label}</strong>
+            <span className={`setup-badge setup-badge--${item.state}`}>
+              {t(`messaging.state.${item.state}`)}
+            </span>
+          </div>
+          <div className="muted endpoints__meta" title={item.path}>
+            {item.path}
+          </div>
+        </div>
+        <div className="endpoints__btns">
+          <button
+            type="button"
+            className={`btn btn--small ${item.state === "installed" ? "" : "btn--primary"}`}
+            disabled={busy}
+            onClick={() => void apply([item.id])}
+          >
+            {actionLabel}
+          </button>
+        </div>
+      </li>
+    );
+  };
+
+  return (
+    <div className="messaging-setup">
+      <div className="endpoints__head">
+        <strong>{t("messaging.title")}</strong>
+        <div className="endpoints__btns">
+          <button type="button" className="btn btn--small" disabled={busy} onClick={() => void refresh()}>
+            {t("messaging.refresh")}
+          </button>
+          <button
+            type="button"
+            className="btn btn--small btn--primary"
+            disabled={busy}
+            onClick={() => void apply(["all"])}
+          >
+            {t("messaging.setupAll")}
+          </button>
+        </div>
+      </div>
+      <p className="field__hint" style={{ margin: "4px 0 12px" }}>
+        {t("messaging.hint")}
+      </p>
+
+      {setup && (
+        <>
+          <div className="endpoints__head" style={{ marginBottom: 6 }}>
+            <span className="field__label">{t("messaging.skillsTitle")}</span>
+            <button
+              type="button"
+              className="btn btn--small"
+              disabled={busy}
+              onClick={() => void apply(["skills"])}
+            >
+              {t("messaging.installSkills")}
+            </button>
+          </div>
+          <ul className="endpoints__list">{setup.skills.map(renderRow)}</ul>
+
+          <div className="endpoints__head" style={{ marginTop: 14, marginBottom: 6 }}>
+            <span className="field__label">{t("messaging.mcpTitle")}</span>
+            <button
+              type="button"
+              className="btn btn--small"
+              disabled={busy}
+              onClick={() => void apply(["mcp"])}
+            >
+              {t("messaging.installMcp")}
+            </button>
+          </div>
+          <ul className="endpoints__list">{setup.mcp.map(renderRow)}</ul>
+          <p className="field__hint" style={{ marginTop: 4 }}>
+            {t("messaging.mcpHint")}
+          </p>
+        </>
+      )}
+      {error && <p className="error">{error}</p>}
+    </div>
+  );
+}
 
 export function SettingsDialog() {
   const t = useT();
@@ -822,6 +962,7 @@ export function SettingsDialog() {
   const set = useStore((s) => s.set);
   const updateBadge = useUpdater((s) => updateNeedsAttention(s.phase));
   const [tab, setTab] = useState<SettingsTab>("general");
+  const [messagingSetup, setMessagingSetup] = useState<MessagingSetupView | null>(null);
   const close = () => set({ dialog: null });
 
   const patch = (p: Partial<typeof settings>) => {
@@ -836,6 +977,7 @@ export function SettingsDialog() {
     { id: "general", label: "settings.tabGeneral", icon: SlidersHorizontal },
     { id: "endpoints", label: "settings.tabEndpoints", icon: Cpu },
     { id: "history", label: "settings.tabHistory", icon: TextSearch },
+    { id: "messaging", label: "settings.tabMessaging", icon: Send },
     { id: "remote", label: "settings.tabRemote", icon: RadioTower },
     { id: "updates", label: "settings.tabUpdates", icon: Download, dot: updateBadge },
   ];
@@ -863,7 +1005,16 @@ export function SettingsDialog() {
               role="tab"
               aria-selected={tab === id}
               className={`settings-nav__item ${tab === id ? "settings-nav__item--on" : ""}`}
-              onClick={() => setTab(id)}
+              onClick={() => {
+                setTab(id);
+                if (id === "updates") useUpdater.getState().refreshQuietly();
+                if (id === "messaging") {
+                  void api
+                    .messagingSetupState()
+                    .then(setMessagingSetup)
+                    .catch(() => {});
+                }
+              }}
             >
               <Icon size={15} />
               <span>{t(label)}</span>
@@ -987,6 +1138,9 @@ export function SettingsDialog() {
               enabled={settings.historySearch}
               onChange={(v) => patch({ historySearch: v })}
             />
+          )}
+          {tab === "messaging" && (
+            <MessagingSettings setup={messagingSetup} onChange={setMessagingSetup} />
           )}
           {tab === "remote" && <RemoteSettings />}
           {tab === "updates" && <UpdatePanel />}

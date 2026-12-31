@@ -183,3 +183,18 @@ export const paneId = (projectId: string, role: PaneRole) =>
   `${projectId}:${role}`;
 
 export type SideTab = "media" | "notes" | "remote";
+
+export type SetupState = "missing" | "outdated" | "installed";
+
+export type SetupTargetStatus = {
+  id: string;
+  label: string;
+  path: string;
+  state: SetupState;
+};
+
+export type MessagingSetupView = {
+  exePath: string;
+  skills: SetupTargetStatus[];
+  mcp: SetupTargetStatus[];
+};

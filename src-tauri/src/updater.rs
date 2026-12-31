@@ -22,12 +22,37 @@ pub struct PendingUpdate(pub Mutex<Option<Update>>);
 pub struct DownloadedUpdate(pub Mutex<Option<Vec<u8>>>);
 
 fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
-    let mut builder = app.updater_builder();
+    let mut builder = app
+        .updater_builder()
+        .header("Cache-Control", "no-cache")
+        .map_err(|e| e.to_string())?;
     if let Ok(url) = std::env::var(ENDPOINT_ENV) {
         let url = Url::parse(&url).map_err(|e| format!("{ENDPOINT_ENV}: {e}"))?;
         builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
     }
     builder.build().map_err(|e| e.to_string())
+}
+
+/// Stores a checked `Update` into `PendingUpdate`, clearing `DownloadedUpdate`
+/// whenever a newer version supersedes an older downloaded installer.
+fn store_pending_update(app: &AppHandle, update: Update) -> Value {
+    let version = update.version.clone();
+    let notes = update.body.clone();
+    let state = app.state::<PendingUpdate>();
+    let mut pending = state.0.lock().unwrap();
+    let same_version = pending.as_ref().map(|u| &u.version) == Some(&version);
+    if !same_version {
+        *app.state::<DownloadedUpdate>().0.lock().unwrap() = None;
+    }
+    *pending = Some(update);
+    drop(pending);
+    let downloaded = app.state::<DownloadedUpdate>().0.lock().unwrap().is_some();
+    json!({
+        "available": true,
+        "version": version,
+        "notes": notes,
+        "downloaded": downloaded,
+    })
 }
 
 /// Checks for a newer version. Returns its version and release notes.
@@ -39,32 +64,40 @@ pub async fn updater_check(app: AppHandle) -> Result<Value, String> {
         return Ok(json!({ "available": false, "dev": true }));
     }
     match updater(&app)?.check().await {
-        Ok(Some(update)) => {
-            let version = update.version.clone();
-            let notes = update.body.clone();
-            let state = app.state::<PendingUpdate>();
-            let mut pending = state.0.lock().unwrap();
-            // A different version invalidates an earlier download.
-            if pending.as_ref().map(|u| &u.version) != Some(&version) {
-                *app.state::<DownloadedUpdate>().0.lock().unwrap() = None;
-            }
-            *pending = Some(update);
-            Ok(json!({ "available": true, "version": version, "notes": notes }))
+        Ok(Some(update)) => Ok(store_pending_update(&app, update)),
+        Ok(None) => {
+            *app.state::<PendingUpdate>().0.lock().unwrap() = None;
+            *app.state::<DownloadedUpdate>().0.lock().unwrap() = None;
+            Ok(json!({ "available": false }))
         }
-        Ok(None) => Ok(json!({ "available": false })),
         Err(e) => Err(e.to_string()),
     }
 }
 
-/// Downloads the installer only. Emits `update:progress` and `update:downloaded`.
+/// Downloads the latest installer. Re-checks `latest.json` first so a stale
+/// cached `PendingUpdate` never forces stepping through intermediate releases.
+/// Emits `update:progress` and `update:downloaded`.
 #[tauri::command]
-pub async fn updater_download(app: AppHandle) -> Result<(), String> {
+pub async fn updater_download(app: AppHandle) -> Result<Value, String> {
+    if !(cfg!(debug_assertions) && std::env::var(ENDPOINT_ENV).is_err())
+        && let Ok(u) = updater(&app)
+        && let Ok(Some(fresh)) = u.check().await
+    {
+        let _ = store_pending_update(&app, fresh);
+    }
+
     // Clone rather than take, so a failed download can be retried without
     // checking again.
     let update = app.state::<PendingUpdate>().0.lock().unwrap().clone();
     let Some(update) = update else {
         return Err("No update has been found".into());
     };
+
+    // If this exact latest version was already downloaded, skip re-downloading.
+    if app.state::<DownloadedUpdate>().0.lock().unwrap().is_some() {
+        let _ = app.emit("update:downloaded", json!({ "version": update.version }));
+        return Ok(json!({ "version": update.version, "notes": update.body }));
+    }
 
     let mut downloaded: usize = 0;
     let progress_app = app.clone();
@@ -84,7 +117,7 @@ pub async fn updater_download(app: AppHandle) -> Result<(), String> {
 
     *app.state::<DownloadedUpdate>().0.lock().unwrap() = Some(bytes);
     let _ = app.emit("update:downloaded", json!({ "version": update.version }));
-    Ok(())
+    Ok(json!({ "version": update.version, "notes": update.body }))
 }
 
 /// Installs a downloaded update while the app is closing, without starting

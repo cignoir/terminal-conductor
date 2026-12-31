@@ -73,13 +73,14 @@ impl ShellKind {
 pub const CLAUDE_EXE_ENV: &str = "TC_CLAUDE_EXE";
 pub const HOOKS_FILE_ENV: &str = "TC_HOOKS_FILE";
 pub const PWSH_INIT_ENV: &str = "TC_PWSH_INIT";
+pub const APP_EXE_ENV: &str = "TC_APP_EXE";
 
 /// cmd.exe init file. ASCII only; `%VAR%` is expanded by cmd in Unicode.
-const INIT_CMD: &str = "@doskey claude=\"%TC_CLAUDE_EXE%\" --settings \"%TC_HOOKS_FILE%\" $*\r\n";
+const INIT_CMD: &str = "@doskey claude=\"%TC_CLAUDE_EXE%\" --settings \"%TC_HOOKS_FILE%\" $*\r\n@doskey tc-msg=\"%TC_APP_EXE%\" msg $*\r\n";
 
-/// PowerShell's `claude` function plus optional endpoint aliases script.
+/// PowerShell's `claude` and `tc-msg` functions plus optional endpoint aliases script.
 const PWSH_INIT: &str =
-    "function global:claude { & $env:TC_CLAUDE_EXE --settings $env:TC_HOOKS_FILE @args }; if ($env:TC_PWSH_INIT -and (Test-Path $env:TC_PWSH_INIT)) { . $env:TC_PWSH_INIT }";
+    "function global:claude { & $env:TC_CLAUDE_EXE --settings $env:TC_HOOKS_FILE @args }; function global:tc-msg { & $env:TC_APP_EXE msg @args }; if ($env:TC_PWSH_INIT -and (Test-Path $env:TC_PWSH_INIT)) { . $env:TC_PWSH_INIT }";
 
 pub struct Launcher {
     pub data_dir: PathBuf,
@@ -243,6 +244,14 @@ impl Launcher {
                 // terminals it recognizes; this terminal understands it.
                 ("AGY_CLI_OSC7501".to_string(), "on".to_string()),
                 (CLAUDE_EXE_ENV.to_string(), self.claude_exe_str()),
+                (
+                    APP_EXE_ENV.to_string(),
+                    self.app_exe.to_string_lossy().to_string(),
+                ),
+                (
+                    crate::messaging::RPC_PIPE_ENV.to_string(),
+                    crate::hook::rpc_pipe_name_for_exe(&self.app_exe),
+                ),
                 (
                     HOOKS_FILE_ENV.to_string(),
                     self.hooks_path().to_string_lossy().to_string(),

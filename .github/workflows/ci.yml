@@ -17,6 +17,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
       - run: npm ci
-      - run: npx tsc --noEmit
+      - run: npm run build
       - run: cargo test -p tc-core
       - run: cargo clippy -p tc-core -p terminal-conductor --all-targets -- -D warnings

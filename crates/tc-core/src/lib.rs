@@ -6,6 +6,7 @@ pub mod history;
 pub mod hook;
 pub mod images;
 pub mod launch;
+pub mod messaging;
 pub mod osc;
 pub mod project;
 pub mod remote;

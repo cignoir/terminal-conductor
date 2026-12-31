@@ -23,6 +23,10 @@ use tc_core::status::{HookMessage, StatusUpdate, interpret};
 use tc_core::store::{SessionInfo, SessionStore, load_json, now_ms, save_json};
 
 pub use tc_core::hook::run_hook_client;
+pub use tc_core::messaging::{
+    MessagingSetupView, apply_messaging_setup, messaging_setup_status, run_mcp_client,
+    run_msg_client,
+};
 
 struct AppState {
     pty: PtyManager,
@@ -1091,6 +1095,19 @@ fn clipboard_files() -> Vec<String> {
     tc_core::clipboard_files()
 }
 
+#[tauri::command]
+fn messaging_setup_state(state: State<'_, AppState>) -> Result<MessagingSetupView, String> {
+    messaging_setup_status(&state.launcher.app_exe)
+}
+
+#[tauri::command]
+fn messaging_setup_apply(
+    state: State<'_, AppState>,
+    targets: Vec<String>,
+) -> Result<MessagingSetupView, String> {
+    apply_messaging_setup(&state.launcher.app_exe, &targets)
+}
+
 fn on_hook(
     app: &AppHandle,
     sessions: &Arc<Mutex<SessionStore>>,
@@ -1423,6 +1440,8 @@ pub fn run() {
             generate_summary,
             path_exists,
             clipboard_files,
+            messaging_setup_state,
+            messaging_setup_apply,
             images_list,
             images_remove,
             images_clear,

@@ -15,6 +15,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
+use tc_core::messaging::{
+    MessageFilter, MessageStatus, MessageStore, ProjectEntry, ResolveError, ResolvedTarget,
+    RpcRequest, RpcResponse, check_message_text, format_envelope, percent_decode,
+    projects_from_value, resolve_sender, resolve_target, start_rpc_server,
+};
 use tc_core::remote::{
     InputError, LockError, LockInfo, LockState, LockTable, check_text, descendant_exes, key_bytes,
     new_secret, program_fields, same_secret, text_bytes,
@@ -107,6 +112,11 @@ pub struct Remote {
     /// One input at a time, so a delayed Enter can't interleave with another
     /// request.
     input_gate: Mutex<()>,
+    /// Persistent session-to-session message queue (`messages.json`).
+    messages: Mutex<MessageStore>,
+    /// Wakes the background delivery worker whenever a message arrives or a
+    /// pane becomes free/idle.
+    delivery_wake: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     closing: AtomicBool,
 }
 
@@ -184,6 +194,7 @@ fn tailscale_ip() -> Result<IpAddr, String> {
 impl Remote {
     pub fn new(data_dir: PathBuf) -> Arc<Self> {
         let config: RemoteConfig = load_json(&data_dir.join("remote.json")).unwrap_or_default();
+        let messages = MessageStore::open(data_dir.join("messages.json"));
         Arc::new(Self {
             data_dir,
             config: Mutex::new(config),
@@ -196,8 +207,16 @@ impl Remote {
             screens: Mutex::new(HashMap::new()),
             next_screen: AtomicU64::new(1),
             input_gate: Mutex::new(()),
+            messages: Mutex::new(messages),
+            delivery_wake: Mutex::new(None),
             closing: AtomicBool::new(false),
         })
+    }
+
+    fn kick_delivery(&self) {
+        if let Some(ref tx) = *self.delivery_wake.lock() {
+            let _ = tx.try_send(());
+        }
     }
 
     fn save_config(&self) {
@@ -275,6 +294,10 @@ impl Remote {
             s.last_message = Some(m.chars().take(MAX_MESSAGE_CHARS).collect());
         }
         s.updated_at = now_ms();
+        drop(map);
+        if matches!(status, Some("idle" | "done")) {
+            self.kick_delivery();
+        }
     }
 
     pub fn on_program_status(&self, pane_id: &str, payload: &str) {
@@ -310,6 +333,10 @@ impl Remote {
             s.last_message = f.get("msg").and_then(|m| decode_b64(m));
         }
         s.updated_at = now_ms();
+        drop(map);
+        if matches!(status, "idle" | "done") {
+            self.kick_delivery();
+        }
     }
 
     /// Esc while Claude Code works interrupts it, and no hook reports that:
@@ -387,6 +414,7 @@ impl Remote {
             self.log("user", pane_id, "user_released", "");
         }
         self.changed(app);
+        self.kick_delivery();
     }
 
     pub fn set_pane_allowed(&self, app: &AppHandle, pane_id: &str, allowed: bool) {
@@ -518,8 +546,30 @@ impl Remote {
     }
 
     /// Runs every few seconds: ends expired leases and leases on panes whose
-    /// AI has exited, and (re)starts the listener once Tailscale is up.
+    /// AI has exited, (re)starts the listener once Tailscale is up, and starts
+    /// the local Named Pipe RPC server plus the queued-message delivery worker.
     pub fn start_ticker(self: &Arc<Self>, app: AppHandle) {
+        {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            *self.delivery_wake.lock() = Some(tx);
+            let me_deliver = self.clone();
+            let app_deliver = app.clone();
+            let _ = std::thread::Builder::new()
+                .name("message-delivery".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        if me_deliver.closing.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        me_deliver.deliver_ready_messages(&app_deliver);
+                    }
+                });
+        }
+        {
+            let me_rpc = self.clone();
+            let app_rpc = app.clone();
+            start_rpc_server(move |req| me_rpc.handle_rpc(&app_rpc, req));
+        }
         let me = self.clone();
         let _ = std::thread::Builder::new()
             .name("remote-tick".into())
@@ -553,6 +603,7 @@ impl Remote {
                     if changed {
                         me.changed(&app);
                     }
+                    me.kick_delivery();
                     // Tailscale may come up after the app; retry every 10 s.
                     if n.is_multiple_of(5) {
                         me.ensure_listener(&app);
@@ -564,6 +615,7 @@ impl Remote {
 
     pub fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
+        let _ = self.delivery_wake.lock().take();
         if let Some(l) = self.listener.lock().take() {
             l.server.unblock();
         }
@@ -669,8 +721,9 @@ impl Remote {
                     match (method.as_str(), parts.as_slice()) {
                         // The only answer that isn't JSON.
                         ("GET", ["sessions", pane, "media", id]) => {
+                            let pane = self.resolve_pane_arg(app, pane);
                             let thumb = query_param(query, "size") == "thumb";
-                            match self.media_file(app, pane, id, thumb) {
+                            match self.media_file(app, &pane, id, thumb) {
                                 Ok(img) => {
                                     image = Some(img);
                                     (200, Value::Null)
@@ -763,47 +816,74 @@ impl Remote {
             .to_string();
         match (method, parts.as_slice()) {
             ("GET", ["sessions"]) => (200, self.sessions(app)),
-            ("POST", ["sessions", pane, "lock"]) => self.acquire(app, peer, pane),
+            ("POST", ["sessions", target, "messages"]) => {
+                self.http_send_message(app, peer, target, &body)
+            }
+            ("GET", ["sessions", target, "messages"]) => {
+                self.http_list_messages(app, target, query)
+            }
+            ("POST", ["sessions", target, "messages", "ack"]) => {
+                self.http_ack_messages(app, peer, target, None, &body)
+            }
+            ("POST", ["sessions", target, "messages", msg_id, "ack"]) => {
+                self.http_ack_messages(app, peer, target, Some(msg_id), &body)
+            }
+            ("GET", ["messages", msg_id]) => self.http_get_message(msg_id),
+            ("POST", ["sessions", pane, "lock"]) => {
+                let pane = self.resolve_pane_arg(app, pane);
+                self.acquire(app, peer, &pane)
+            }
             ("POST", ["sessions", pane, "lock", "heartbeat"]) => {
-                match self.locks.lock().renew(pane, &lease, now_ms()) {
+                let pane = self.resolve_pane_arg(app, pane);
+                match self.locks.lock().renew(&pane, &lease, now_ms()) {
                     Ok(exp) => (200, json!({"expiresAt": exp})),
                     Err(_) => (409, json!({"error": "bad_lease"})),
                 }
             }
             ("DELETE", ["sessions", pane, "lock"]) => {
+                let pane = self.resolve_pane_arg(app, pane);
                 let lease = if lease.is_empty() {
                     query_param(query, "lease")
                 } else {
                     lease
                 };
-                match self.locks.lock().release(pane, &lease, now_ms()) {
+                match self.locks.lock().release(&pane, &lease, now_ms()) {
                     Ok(()) => {
-                        self.record(app, peer, pane, "released", "");
+                        self.record(app, peer, &pane, "released", "");
+                        self.kick_delivery();
                         (200, json!({"ok": true}))
                     }
                     Err(_) => (409, json!({"error": "bad_lease"})),
                 }
             }
-            ("POST", ["sessions", pane, "input"]) => self.input(app, peer, pane, &lease, &body),
+            ("POST", ["sessions", pane, "input"]) => {
+                let pane = self.resolve_pane_arg(app, pane);
+                self.input(app, peer, &pane, &lease, &body)
+            }
             ("GET", ["sessions", pane, "screen"]) => {
-                if let Err(e) = self.may_read(app, pane) {
+                let pane = self.resolve_pane_arg(app, pane);
+                if let Err(e) = self.may_read(app, &pane) {
                     return e;
                 }
-                match self.screen(app, pane) {
+                match self.screen(app, &pane) {
                     Some(text) => (200, json!({"paneId": pane, "text": text})),
                     None => (503, json!({"error": "screen_unavailable"})),
                 }
             }
-            ("GET", ["sessions", pane, "media"]) => self.media_list(app, pane),
+            ("GET", ["sessions", pane, "media"]) => {
+                let pane = self.resolve_pane_arg(app, pane);
+                self.media_list(app, &pane)
+            }
             ("GET", ["sessions", pane, "output"]) => {
-                if let Err(e) = self.may_read(app, pane) {
+                let pane = self.resolve_pane_arg(app, pane);
+                if let Err(e) = self.may_read(app, &pane) {
                     return e;
                 }
                 let since: u64 = query_param(query, "since").parse().unwrap_or(0);
                 let Some(state) = app.try_state::<AppState>() else {
                     return (503, json!({"error": "not_ready"}));
                 };
-                match state.pty.read_since(pane, since, 1024 * 1024) {
+                match state.pty.read_since(&pane, since, 1024 * 1024) {
                     Some((data, start, end)) => (
                         200,
                         json!({"start": start, "end": end, "truncated": start > since, "data": encode_b64(&data)}),
@@ -953,6 +1033,11 @@ impl Remote {
                 } else {
                     None
                 };
+                let unread_messages = if ok {
+                    Some(self.messages.lock().unread_count(&pane))
+                } else {
+                    None
+                };
                 json!({
                     "paneId": pane,
                     "project": names.get(project).cloned().unwrap_or_default(),
@@ -961,6 +1046,7 @@ impl Remote {
                     "ai": ai,
                     "status": status,
                     "lastMessage": last_message,
+                    "unreadMessages": unread_messages,
                     "lock": self.locks.lock().state(&pane, now),
                 })
             })
@@ -1089,6 +1175,589 @@ impl Remote {
         };
         self.record(app, peer, pane, "input", &detail);
         Ok((200, json!({"ok": true, "expiresAt": renewed})))
+    }
+
+    // ---- session-to-session messaging (HTTP + local Named Pipe RPC) ----
+
+    fn load_projects(&self) -> Vec<ProjectEntry> {
+        let doc: Value = load_json(&self.data_dir.join("projects.json")).unwrap_or(Value::Null);
+        projects_from_value(&doc)
+    }
+
+    fn alive_panes(app: &AppHandle) -> Vec<String> {
+        app.try_state::<AppState>()
+            .map(|s| s.pty.alive_panes())
+            .unwrap_or_default()
+    }
+
+    fn resolve_session_target(
+        &self,
+        app: &AppHandle,
+        raw: &str,
+    ) -> Result<ResolvedTarget, ResolveError> {
+        let projects = self.load_projects();
+        let alive = Self::alive_panes(app);
+        resolve_target(&projects, &alive, raw)
+    }
+
+    /// Resolves a URL path `{pane}` segment: percent-decodes it and maps a
+    /// project name to its `<uuid>:claude` pane while preserving raw `paneId`s.
+    fn resolve_pane_arg(&self, app: &AppHandle, raw: &str) -> String {
+        let decoded = percent_decode(raw);
+        self.resolve_session_target(app, &decoded)
+            .map(|r| r.pane_id)
+            .unwrap_or(decoded)
+    }
+
+    fn pane_ai_and_status(&self, app: &AppHandle, pane_id: &str) -> (Option<&'static str>, String) {
+        let ai = self.ai_in_pane(app, pane_id);
+        let st = self.status.lock().get(pane_id).cloned().unwrap_or_default();
+        let status = ai
+            .and_then(|a| effective_status(&st, a))
+            .unwrap_or("offline")
+            .to_string();
+        (ai, status)
+    }
+
+    fn http_resolve_allowed(
+        &self,
+        app: &AppHandle,
+        raw_target: &str,
+    ) -> Result<ResolvedTarget, (u16, Value)> {
+        let decoded = percent_decode(raw_target);
+        let resolved = self.resolve_session_target(app, &decoded).map_err(|e| {
+            let code = match e {
+                ResolveError::UnknownSession => 404,
+                ResolveError::AmbiguousTarget => 409,
+            };
+            (code, json!({ "error": e.code() }))
+        })?;
+        if !self.allowed(&resolved.pane_id) {
+            return Err((403, json!({ "error": "pane_not_allowed" })));
+        }
+        Ok(resolved)
+    }
+
+    fn http_send_message(
+        &self,
+        app: &AppHandle,
+        peer: &str,
+        raw_target: &str,
+        body: &Value,
+    ) -> (u16, Value) {
+        let resolved = match self.http_resolve_allowed(app, raw_target) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let text = body
+            .get("text")
+            .or_else(|| body.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Err(code) = check_message_text(text) {
+            return (400, json!({ "error": code }));
+        }
+        let projects = self.load_projects();
+        let explicit_from = body.get("from").and_then(|v| v.as_str());
+        let fallback_name = {
+            let c = self.config.lock();
+            if c.client_name.trim().is_empty() {
+                "remote".to_string()
+            } else {
+                c.client_name.clone()
+            }
+        };
+        let (from, from_pane) = resolve_sender(&projects, None, explicit_from, &fallback_name);
+        let to_label = resolved
+            .project_name
+            .clone()
+            .unwrap_or_else(|| resolved.pane_id.clone());
+        let msg = {
+            let mut store = self.messages.lock();
+            store.rebind_recreated_projects(&projects);
+            store.enqueue(
+                to_label,
+                resolved.pane_id.clone(),
+                from.clone(),
+                from_pane,
+                text.to_string(),
+                true,
+                now_ms(),
+            )
+        };
+        self.record(
+            app,
+            peer,
+            &resolved.pane_id,
+            "message_queued",
+            &format!("from {from} ({})", msg.id),
+        );
+        self.kick_delivery();
+        let (ai, recipient_status) = self.pane_ai_and_status(app, &resolved.pane_id);
+        (
+            200,
+            json!({
+                "ok": true,
+                "message": msg,
+                "recipientAi": ai,
+                "recipientStatus": recipient_status,
+            }),
+        )
+    }
+
+    fn http_list_messages(&self, app: &AppHandle, raw_target: &str, query: &str) -> (u16, Value) {
+        let resolved = match self.http_resolve_allowed(app, raw_target) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let projects = self.load_projects();
+        let unread_flag = matches!(
+            query_param(query, "unread").to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        );
+        let status_q = query_param(query, "status");
+        let filter = if unread_flag {
+            MessageFilter::Unread
+        } else {
+            MessageFilter::parse_or(
+                (!status_q.is_empty()).then_some(status_q.as_str()),
+                MessageFilter::All,
+            )
+        };
+        let (unread, list) = {
+            let mut store = self.messages.lock();
+            store.rebind_recreated_projects(&projects);
+            store.list_for_target(&resolved.pane_id, filter)
+        };
+        (
+            200,
+            json!({
+                "paneId": resolved.pane_id,
+                "project": resolved.project_name,
+                "unreadCount": unread,
+                "messages": list,
+            }),
+        )
+    }
+
+    fn http_ack_messages(
+        &self,
+        app: &AppHandle,
+        peer: &str,
+        raw_target: &str,
+        path_msg_id: Option<&str>,
+        body: &Value,
+    ) -> (u16, Value) {
+        let resolved = match self.http_resolve_allowed(app, raw_target) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let projects = self.load_projects();
+        let all = body.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+        let id = path_msg_id
+            .map(percent_decode)
+            .or_else(|| body.get("id").and_then(|v| v.as_str()).map(str::to_string));
+
+        if all && id.is_none() {
+            let count = {
+                let mut store = self.messages.lock();
+                store.rebind_recreated_projects(&projects);
+                store.ack_all_delivered(&resolved.pane_id, now_ms())
+            };
+            if count > 0 {
+                self.record(
+                    app,
+                    peer,
+                    &resolved.pane_id,
+                    "message_acked",
+                    &format!("{count} delivered"),
+                );
+            }
+            return (200, json!({ "ok": true, "ackedCount": count }));
+        }
+
+        let Some(msg_id) = id.filter(|s| !s.trim().is_empty()) else {
+            return (400, json!({ "error": "missing_message_id" }));
+        };
+        let res = {
+            let mut store = self.messages.lock();
+            store.rebind_recreated_projects(&projects);
+            store.ack_one(&msg_id, Some(&resolved.pane_id), now_ms())
+        };
+        match res {
+            Ok(msg) => {
+                self.record(app, peer, &resolved.pane_id, "message_acked", &msg.id);
+                (200, json!({ "ok": true, "message": msg }))
+            }
+            Err(code) => (404, json!({ "error": code })),
+        }
+    }
+
+    fn http_get_message(&self, raw_id: &str) -> (u16, Value) {
+        let id = percent_decode(raw_id);
+        let projects = self.load_projects();
+        let msg = {
+            let mut store = self.messages.lock();
+            store.rebind_recreated_projects(&projects);
+            store.get(&id)
+        };
+        let Some(msg) = msg else {
+            return (404, json!({ "error": "unknown_message" }));
+        };
+        if !self.allowed(&msg.to_pane) {
+            return (403, json!({ "error": "pane_not_allowed" }));
+        }
+        (200, json!({ "message": msg }))
+    }
+
+    fn handle_rpc(&self, app: &AppHandle, req: RpcRequest) -> RpcResponse {
+        let projects = self.load_projects();
+        let alive = Self::alive_panes(app);
+        match req {
+            RpcRequest::ListSessions { caller_pane } => {
+                self.messages.lock().rebind_recreated_projects(&projects);
+                let caller_proj = caller_pane
+                    .as_deref()
+                    .map(|p| p.rsplit_once(':').map(|(id, _)| id).unwrap_or(p));
+                let mut sessions = Vec::new();
+                for p in &projects {
+                    let top_pane = format!("{}:claude", p.id);
+                    let open = alive.contains(&top_pane);
+                    let (ai, status) = if open {
+                        self.pane_ai_and_status(app, &top_pane)
+                    } else {
+                        (None, "offline".to_string())
+                    };
+                    let unread = self.messages.lock().unread_count(&top_pane);
+                    let is_self = caller_proj == Some(p.id.as_str());
+                    sessions.push(json!({
+                        "project": p.name,
+                        "paneId": top_pane,
+                        "open": open,
+                        "ai": ai,
+                        "status": status,
+                        "unreadMessages": unread,
+                        "isSelf": is_self,
+                    }));
+                }
+                let self_name = caller_proj
+                    .and_then(|id| projects.iter().find(|p| p.id == id))
+                    .map(|p| p.name.clone());
+                RpcResponse::ok(json!({
+                    "self": self_name,
+                    "selfPaneId": caller_pane,
+                    "sessions": sessions,
+                }))
+            }
+            RpcRequest::SendMessage {
+                caller_pane,
+                to,
+                text,
+                from,
+            } => {
+                if let Err(code) = check_message_text(&text) {
+                    return RpcResponse::err(code);
+                }
+                let resolved = match resolve_target(&projects, &alive, &to) {
+                    Ok(r) => r,
+                    Err(e) => return RpcResponse::err(e.code()),
+                };
+                let (sender, from_pane) = resolve_sender(
+                    &projects,
+                    caller_pane.as_deref(),
+                    from.as_deref(),
+                    "local",
+                );
+                let to_label = resolved
+                    .project_name
+                    .clone()
+                    .unwrap_or_else(|| resolved.pane_id.clone());
+                let msg = {
+                    let mut store = self.messages.lock();
+                    store.rebind_recreated_projects(&projects);
+                    store.enqueue(
+                        to_label,
+                        resolved.pane_id.clone(),
+                        sender.clone(),
+                        from_pane,
+                        text,
+                        false,
+                        now_ms(),
+                    )
+                };
+                self.record(
+                    app,
+                    "local",
+                    &resolved.pane_id,
+                    "message_queued",
+                    &format!("from {sender} ({})", msg.id),
+                );
+                self.kick_delivery();
+                let (ai, recipient_status) = self.pane_ai_and_status(app, &resolved.pane_id);
+                RpcResponse::ok(json!({
+                    "ok": true,
+                    "message": msg,
+                    "recipientAi": ai,
+                    "recipientStatus": recipient_status,
+                }))
+            }
+            RpcRequest::ListMessages {
+                caller_pane,
+                target,
+                status,
+                sent_by_me,
+            } => {
+                if sent_by_me {
+                    let (sender_name, sender_pane) = resolve_sender(
+                        &projects,
+                        caller_pane.as_deref(),
+                        target.as_deref(),
+                        "",
+                    );
+                    if sender_name == "external" && sender_pane.is_none() {
+                        return RpcResponse::err("missing_caller_session");
+                    }
+                    let filter = MessageFilter::parse_or(status.as_deref(), MessageFilter::All);
+                    let list = {
+                        let mut store = self.messages.lock();
+                        store.rebind_recreated_projects(&projects);
+                        store.list_sent_by(&sender_name, sender_pane.as_deref(), filter)
+                    };
+                    return RpcResponse::ok(json!({
+                        "from": sender_name,
+                        "count": list.len(),
+                        "messages": list,
+                    }));
+                }
+
+                let Some(raw_target) = target
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        // Default to the caller's project top pane (`:claude`) so
+                        // `tc-msg inbox` in the bottom shell sees project messages too.
+                        caller_pane.map(|p| {
+                            let proj = p.rsplit_once(':').map(|(id, _)| id).unwrap_or(&p);
+                            format!("{proj}:claude")
+                        })
+                    })
+                else {
+                    return RpcResponse::err("missing_target_session");
+                };
+                let resolved = match resolve_target(&projects, &alive, &raw_target) {
+                    Ok(r) => r,
+                    Err(e) => return RpcResponse::err(e.code()),
+                };
+                let filter = MessageFilter::parse_or(status.as_deref(), MessageFilter::Unread);
+                let (unread, list) = {
+                    let mut store = self.messages.lock();
+                    store.rebind_recreated_projects(&projects);
+                    store.list_for_target(&resolved.pane_id, filter)
+                };
+                RpcResponse::ok(json!({
+                    "project": resolved.project_name,
+                    "paneId": resolved.pane_id,
+                    "unreadCount": unread,
+                    "messages": list,
+                }))
+            }
+            RpcRequest::GetMessage { id, .. } => {
+                let msg = {
+                    let mut store = self.messages.lock();
+                    store.rebind_recreated_projects(&projects);
+                    store.get(id.trim())
+                };
+                match msg {
+                    Some(m) => RpcResponse::ok(json!({ "message": m })),
+                    None => RpcResponse::err("unknown_message"),
+                }
+            }
+            RpcRequest::AckMessage {
+                caller_pane,
+                target,
+                id,
+                all,
+            } => {
+                if all && id.is_none() {
+                    let Some(raw_target) = target
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            caller_pane.map(|p| {
+                                let proj = p.rsplit_once(':').map(|(id, _)| id).unwrap_or(&p);
+                                format!("{proj}:claude")
+                            })
+                        })
+                    else {
+                        return RpcResponse::err("missing_target_session");
+                    };
+                    let resolved = match resolve_target(&projects, &alive, &raw_target) {
+                        Ok(r) => r,
+                        Err(e) => return RpcResponse::err(e.code()),
+                    };
+                    let count = {
+                        let mut store = self.messages.lock();
+                        store.rebind_recreated_projects(&projects);
+                        store.ack_all_delivered(&resolved.pane_id, now_ms())
+                    };
+                    if count > 0 {
+                        self.record(
+                            app,
+                            "local",
+                            &resolved.pane_id,
+                            "message_acked",
+                            &format!("{count} delivered"),
+                        );
+                    }
+                    return RpcResponse::ok(json!({
+                        "ok": true,
+                        "ackedCount": count,
+                        "paneId": resolved.pane_id,
+                    }));
+                }
+
+                let Some(msg_id) = id.filter(|s| !s.trim().is_empty()) else {
+                    return RpcResponse::err("missing_message_id");
+                };
+                let expected_pane = match target.filter(|s| !s.trim().is_empty()) {
+                    Some(raw) => match resolve_target(&projects, &alive, &raw) {
+                        Ok(r) => Some(r.pane_id),
+                        Err(e) => return RpcResponse::err(e.code()),
+                    },
+                    None => None,
+                };
+                let res = {
+                    let mut store = self.messages.lock();
+                    store.rebind_recreated_projects(&projects);
+                    store.ack_one(msg_id.trim(), expected_pane.as_deref(), now_ms())
+                };
+                match res {
+                    Ok(msg) => {
+                        self.record(app, "local", &msg.to_pane, "message_acked", &msg.id);
+                        RpcResponse::ok(json!({ "ok": true, "message": msg }))
+                    }
+                    Err(code) => RpcResponse::err(code),
+                }
+            }
+        }
+    }
+
+    /// Delivers the oldest queued message for each pane that is currently free
+    /// (`LockState::Free`) and waiting at a prompt (`idle` or `done`).
+    fn deliver_ready_messages(&self, app: &AppHandle) {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let projects = self.load_projects();
+        let heads = {
+            let mut store = self.messages.lock();
+            store.rebind_recreated_projects(&projects);
+            store.queued_heads()
+        };
+        if heads.is_empty() {
+            return;
+        }
+
+        for candidate in heads {
+            if self.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            if candidate.via_remote && !self.allowed(&candidate.to_pane) {
+                continue;
+            }
+            if self.ai_in_pane(app, &candidate.to_pane).is_none() {
+                continue;
+            }
+            if self.locks.lock().state(&candidate.to_pane, now_ms()) != LockState::Free {
+                continue;
+            }
+
+            let _one = self.input_gate.lock();
+            let Some(fresh) = self
+                .messages
+                .lock()
+                .get(&candidate.id)
+                .filter(|m| m.status == MessageStatus::Queued)
+            else {
+                continue;
+            };
+            if fresh.via_remote && !self.allowed(&fresh.to_pane) {
+                continue;
+            }
+            let Some(ai) = self.ai_in_pane(app, &fresh.to_pane) else {
+                continue;
+            };
+            let st = self
+                .status
+                .lock()
+                .get(&fresh.to_pane)
+                .cloned()
+                .unwrap_or_default();
+            if !matches!(effective_status(&st, ai), Some("idle" | "done")) {
+                continue;
+            }
+            let now = now_ms();
+            if !self
+                .messages
+                .lock()
+                .can_deliver_to_pane(&fresh.to_pane, st.updated_at, now)
+            {
+                continue;
+            }
+
+            // Hold a transient lease across paste + enter_delay + Enter so
+            // neither user keystrokes nor an external /lock can interleave.
+            let Ok((lease, _)) = self.locks.lock().acquire(&fresh.to_pane, now) else {
+                continue;
+            };
+
+            let envelope = format_envelope(&fresh);
+            let bytes = text_bytes(&envelope);
+            if state.pty.write(&fresh.to_pane, &bytes).is_err() {
+                let _ = self.locks.lock().release(&fresh.to_pane, &lease, now_ms());
+                continue;
+            }
+
+            let delay = enter_delay(ai, bytes.len());
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+
+            // If the user explicitly reclaimed the pane or the AI exited
+            // during `enter_delay`, abort before sending Enter.
+            let still_ours = self
+                .locks
+                .lock()
+                .check(&fresh.to_pane, &lease, now_ms())
+                .is_ok();
+            if !still_ours || self.ai_in_pane(app, &fresh.to_pane).is_none() {
+                let _ = self.locks.lock().release(&fresh.to_pane, &lease, now_ms());
+                continue;
+            }
+
+            let sent = state.pty.write(&fresh.to_pane, b"\r").is_ok();
+            let _ = self.locks.lock().release(&fresh.to_pane, &lease, now_ms());
+            if !sent {
+                continue;
+            }
+
+            if let Some(delivered) =
+                self.messages
+                    .lock()
+                    .mark_delivered(&fresh.id, &fresh.to_pane, now_ms())
+            {
+                let peer = if delivered.via_remote {
+                    "remote-msg"
+                } else {
+                    "local-msg"
+                };
+                self.record(
+                    app,
+                    peer,
+                    &delivered.to_pane,
+                    "message_delivered",
+                    &format!("from {} ({})", delivered.from, delivered.id),
+                );
+            }
+        }
     }
 }
 

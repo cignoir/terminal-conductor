@@ -98,6 +98,12 @@ Tailscale の同じネットワークにある別のプログラム（別の PC 
 | `GET /sessions/{id}/media` | そのプロジェクトのメディアパネルの一覧。`id`・`kind`（image・video・audio・html）・`name`・`path`・`size`・`modified`・`foundAt`（許可したペインで AI が動いている間） |
 | `GET /sessions/{id}/media/{mediaId}` | 一覧の画像をそのまま返す。`?size=thumb` で縮小版。画像以外は断る（415） |
 | `GET /sessions/{id}/output?since=n` | `n` バイト目からの生の出力（base64。`start`・`end`・`truncated` 付き。許可したペインで AI が動いている間）。AI を起動する前にペインに出ていた分も含むことがある |
+| `POST /sessions/{idOrName}/messages` | キュー付きメッセージ送信（`{"text": "…", "from": "…"}`）。宛先が `working` の間は保持し、`idle` / `done` で自動入力・送信 |
+| `GET /sessions/{idOrName}/messages` | メッセージ一覧と `unreadCount`（`?unread=1` または `?status=unread\|queued\|delivered\|acked\|all`） |
+| `POST /sessions/{idOrName}/messages/{msgId}/ack` | メッセージを既読（`acked`）にする（`POST /sessions/{idOrName}/messages/ack` に `{"all": true}` でも一括既読可） |
+| `GET /messages/{msgId}` | 指定メッセージの配送・既読状態を取得 |
+
+`{id}` / `{idOrName}` には `paneId`（`<uuid>:claude`）のほかプロジェクト名も指定できます。また同じ PC 上のセッション同士は、Tailscale 設定なしで内蔵 MCP サーバー（`terminal-conductor.exe mcp`）および各ペインに自動定義される `tc-msg` コマンドで直接やりとりできます（**設定 → メッセージ連携** から共有スキルの配置と MCP 登録をワンクリックで行えます。詳細は [`skills/conductor-messaging/SKILL.md`](skills/conductor-messaging/SKILL.md) 参照）。
 
 ロックの取得・解放、入力、断った要求（トークン違いを含む）を、設定と同じフォルダの `remote-log.jsonl` に記録します。「リモート」タブの **すべて止める** で、すべてのロックを外して待ち受けを止めます。
 
@@ -132,6 +138,7 @@ Tailscale の同じネットワークにある別のプログラム（別の PC 
 | `settings.json` | 設定 |
 | `sessions.json` | ペインごとの Claude のセッション ID と最後の返答 |
 | `remote.json` | リモート操作の設定（トークンはハッシュで保存） |
+| `messages.json` | セッション間メッセージの永続キューと未読・既読状態 |
 | `remote-log.jsonl` | リモート操作の要求の記録 |
 | `tc-hooks.json` | `claude --settings` に渡す hook 設定（起動のたびに作り直す） |
 | `shell/` | シェルに `claude` エイリアスを定義する初期化ファイル（起動のたびに作り直す） |

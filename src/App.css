@@ -1302,8 +1302,34 @@ select {
   justify-content: flex-end;
   gap: 6px;
 }
-  border-top-color: #2f4a73;
-  background: #172131;
+
+.setup-item__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.setup-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--line-2);
+  color: var(--muted);
+  background: var(--panel);
+}
+
+.setup-badge--installed {
+  color: #56d39a;
+  border-color: rgba(63, 178, 127, 0.45);
+  background: rgba(63, 178, 127, 0.14);
+}
+
+.setup-badge--outdated {
+  color: #f0b95b;
+  border-color: rgba(224, 163, 58, 0.45);
+  background: rgba(224, 163, 58, 0.14);
 }
 
 /* ---------- conversation search ---------- */

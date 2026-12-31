@@ -35,6 +35,12 @@ type CheckResult = {
   dev?: boolean;
   version?: string;
   notes?: string | null;
+  downloaded?: boolean;
+};
+
+type DownloadResult = {
+  version?: string;
+  notes?: string | null;
 };
 
 /** Check once this long after startup, quietly. */
@@ -47,13 +53,18 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 function phaseFrom(res: CheckResult): UpdatePhase {
   if (res.dev) return { status: "dev" };
   if (!res.available) return { status: "uptodate" };
-  return { status: "available", version: res.version, notes: res.notes ?? undefined };
+  return {
+    status: res.downloaded ? "ready" : "available",
+    version: res.version,
+    notes: res.notes ?? undefined,
+  };
 }
 
 type UpdaterStore = {
   phase: UpdatePhase;
   currentVersion: string;
   check: () => Promise<void>;
+  refreshQuietly: () => void;
   download: () => Promise<void>;
   install: (beforeInstall: () => Promise<void>) => Promise<void>;
 };
@@ -63,19 +74,60 @@ export const useUpdater = create<UpdaterStore>((set, get) => ({
   currentVersion: "",
 
   check: async () => {
-    set({ phase: { status: "checking" } });
+    const prev = get().phase;
+    if (prev.status === "downloading" || prev.status === "installing") return;
+    set({ phase: { ...prev, status: "checking", error: undefined } });
     try {
       set({ phase: phaseFrom(await invoke<CheckResult>("updater_check")) });
     } catch (e) {
-      set({ phase: { status: "error", error: errorText(e) } });
+      set({
+        phase:
+          prev.status === "ready" || prev.status === "available"
+            ? { ...prev, error: errorText(e) }
+            : { status: "error", error: errorText(e) },
+      });
     }
+  },
+
+  refreshQuietly: () => {
+    const prev = get().phase;
+    if (
+      prev.status === "checking" ||
+      prev.status === "downloading" ||
+      prev.status === "installing"
+    ) {
+      return;
+    }
+    const wasReady = prev.status === "ready";
+    invoke<CheckResult>("updater_check")
+      .then((res) => {
+        if (!res) return;
+        if (res.available || res.dev) {
+          set({ phase: phaseFrom(res) });
+          // If an older update had already been downloaded ("ready") and a
+          // newer release superseded it, fetch the newer installer automatically
+          // so "Install on exit" / "Restart and update" jumps straight to latest.
+          if (wasReady && res.available && !res.downloaded) {
+            void get().download();
+          }
+        }
+      })
+      .catch(() => {});
   },
 
   download: async () => {
     set((s) => ({ phase: { ...s.phase, status: "downloading", percent: 0, error: undefined } }));
     try {
-      await invoke("updater_download");
-      set((s) => ({ phase: { ...s.phase, status: "ready", error: undefined } }));
+      const res = await invoke<DownloadResult>("updater_download");
+      set((s) => ({
+        phase: {
+          ...s.phase,
+          status: "ready",
+          version: res?.version ?? s.phase.version,
+          notes: res?.notes ?? s.phase.notes,
+          error: undefined,
+        },
+      }));
     } catch (e) {
       // The found update stays in Rust, so the download can be retried.
       set((s) => ({ phase: { ...s.phase, status: "available", error: errorText(e) } }));
@@ -119,17 +171,9 @@ export function startUpdater() {
     useUpdater.setState((s) => ({ phase: { ...s.phase, status: "ready", error: undefined } }));
   });
 
-  // Quiet checks: only surface a found update (or dev mode); ignore failures
-  // and "up to date", and never interrupt a download in progress.
-  const quietCheck = () => {
-    const { status } = useUpdater.getState().phase;
-    if (status === "downloading" || status === "ready" || status === "installing") return;
-    invoke<CheckResult>("updater_check")
-      .then((res) => {
-        if (res?.available || res?.dev) useUpdater.setState({ phase: phaseFrom(res) });
-      })
-      .catch(() => {});
-  };
+  // Quiet checks: surface new updates and supersede stale cached versions
+  // without interrupting an active download or install.
+  const quietCheck = () => useUpdater.getState().refreshQuietly();
   window.setTimeout(quietCheck, STARTUP_CHECK_DELAY_MS);
   window.setInterval(quietCheck, PERIODIC_CHECK_MS);
 }

@@ -12,21 +12,42 @@ pub const PANE_ENV: &str = "TC_PANE_ID";
 /// and an installed copy running side by side get different pipes and never
 /// take each other's hook messages.
 pub fn pipe_name() -> String {
+    pipe_base(exe_hash())
+}
+
+/// Request/response pipe used by local `mcp` and `msg` subcommands to talk to
+/// the running Terminal Conductor instance.
+pub fn rpc_pipe_name() -> String {
+    format!("{}-rpc", pipe_base(exe_hash()))
+}
+
+/// Request/response pipe name derived for a specific executable path.
+pub fn rpc_pipe_name_for_exe(exe: &std::path::Path) -> String {
+    format!("{}-rpc", pipe_base(exe_hash_of(exe)))
+}
+
+fn pipe_base(hash: u64) -> String {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
     let safe: String = user
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    format!(r"\\.\pipe\terminal-conductor-{safe}-{:016x}", exe_hash())
+    format!(r"\\.\pipe\terminal-conductor-{safe}-{hash:016x}")
 }
 
 /// FNV-1a of the executable's canonical, lowercased path. Canonicalizing
 /// matters: hooks may start the exe through its 8.3 short path.
 fn exe_hash() -> u64 {
-    let path = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map(|p| p.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    std::env::current_exe()
+        .map(|p| exe_hash_of(&p))
+        .unwrap_or(0xcbf2_9ce4_8422_2325u64)
+}
+
+fn exe_hash_of(exe: &std::path::Path) -> u64 {
+    let path = std::fs::canonicalize(exe)
+        .unwrap_or_else(|_| exe.to_path_buf())
+        .to_string_lossy()
+        .to_lowercase();
     path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
     })
