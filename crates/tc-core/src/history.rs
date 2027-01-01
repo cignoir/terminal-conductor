@@ -1132,6 +1132,15 @@ fn collect_codex_jsonl(dir: &Path, out: &mut Vec<(i64, PathBuf)>) {
     }
 }
 
+/// `(model_provider, last_model)` of the most recently modified Codex
+/// conversation for `cwd`.
+pub fn latest_codex_provider_and_model(cwd: &str) -> Option<(Option<String>, Option<String>)> {
+    let (_, path) = latest_codex_conversation(cwd)?;
+    let (_, _, provider) = codex_session_meta_full(&path)?;
+    let model = codex_last_model_in_jsonl(&path);
+    Some((provider, model))
+}
+
 /// The most recently modified Codex CLI `.jsonl` transcript for `cwd`
 /// (excluding subagent threads).
 pub fn latest_codex_conversation(cwd: &str) -> Option<(String, PathBuf)> {

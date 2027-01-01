@@ -257,6 +257,7 @@ struct EventBridge {
     images: Arc<Mutex<ImageRegistry>>,
     scans: ImageScans,
     pane_cwds: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    endpoints: Arc<Mutex<Vec<Endpoint>>>,
     remote: Arc<remote::Remote>,
 }
 
@@ -272,14 +273,17 @@ struct PaneExit {
 struct ProgramStatusEvent {
     pane_id: String,
     payload: String,
+    endpoint_label: Option<String>,
 }
 
 impl PaneEvents for EventBridge {
     fn on_program_status(&self, pane_id: &str, payload: &str) {
         self.remote.on_program_status(pane_id, payload);
         let fields = tc_core::remote::program_fields(payload);
+        let app_kind = fields.get("app").copied();
+        let mut endpoint_label = None;
         if let Some(cwd) = self.pane_cwds.lock().get(pane_id).cloned() {
-            match (fields.get("app").copied(), fields.get("state").copied()) {
+            match (app_kind, fields.get("state").copied()) {
                 (Some("antigravity"), Some("working" | "blocked")) => {
                     self.scans.request_agy(pane_id, &cwd);
                 }
@@ -294,12 +298,24 @@ impl PaneEvents for EventBridge {
                 }
                 _ => {}
             }
+            if app_kind == Some("codex")
+                && let Some((Some(prov), model)) =
+                    tc_core::history::latest_codex_provider_and_model(&cwd)
+            {
+                endpoint_label = self
+                    .endpoints
+                    .lock()
+                    .iter()
+                    .find(|e| e.id == prov)
+                    .map(|ep| ep.display_for(model.as_deref()));
+            }
         }
         let _ = self.app.emit(
             "program-status",
             ProgramStatusEvent {
                 pane_id: pane_id.to_string(),
                 payload: payload.to_string(),
+                endpoint_label,
             },
         );
     }
@@ -645,7 +661,7 @@ fn endpoint_launch(
         .to_string();
     let cmd_line = match resume_id.as_deref() {
         Some(cid) => codex_resume_line(cid, Some(&ep.id), Some(&chosen_model), &endpoints)?,
-        None => codex_start_line(&ep.id, &chosen_model)?,
+        None => codex_start_line(&ep, &chosen_model)?,
     };
     start_endpoint_in_pane(
         app,
@@ -1362,6 +1378,7 @@ pub fn run() {
                     images: images.clone(),
                     scans: image_scans.clone(),
                     pane_cwds: pane_cwds.clone(),
+                    endpoints: endpoints.clone(),
                     remote: remote.clone(),
                 })),
                 sessions,

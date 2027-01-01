@@ -202,8 +202,11 @@ const en = {
   "endpoints.serverNone": "None (already running, e.g. Ollama)",
   "endpoints.serverLlamaRouter": "llama-server router (start automatically)",
   "endpoints.serverStart": "Start command / batch file",
-  "endpoints.models": "Models (one per line: model, label, alias)",
-  "endpoints.modelsHint": "Example: glimmer-q3, Q3 (fast), glimmer-q3",
+  "endpoints.models": "Models (one per line: model, label, alias[, contextWindow])",
+  "endpoints.modelsHint":
+    "Optional 4th value overrides contextWindow for that model (e.g. glimmer-q3-vision, Q3 Vision, glimmer-q3-vision, 16384).",
+  "endpoints.ollamaHint":
+    "Ollama defaults to a 4,096 context window. If Codex fails with 'exceeds the available context size', set OLLAMA_CONTEXT_LENGTH=32768 in your user environment variables and restart Ollama.",
   "endpoints.defaultModel": "Default model",
   "endpoints.save": "Save endpoint",
   "endpoints.saved": "Saved local endpoints.",
@@ -577,8 +580,11 @@ const ja: Record<MessageKey, string> = {
   "endpoints.serverNone": "しない（常駐サーバー・Ollama など）",
   "endpoints.serverLlamaRouter": "llama-server router（未起動なら自動起動）",
   "endpoints.serverStart": "起動コマンド / バッチファイル",
-  "endpoints.models": "モデル一覧（1行に1つ：モデル名, 表示名, 短い名前）",
-  "endpoints.modelsHint": "例：glimmer-q3, Q3（速い）, glimmer-q3",
+  "endpoints.models": "モデル一覧（1行に1つ：モデル名, 表示名, 短い名前[, コンテキスト長]）",
+  "endpoints.modelsHint":
+    "4つ目に数値を書くと、そのモデルだけコンテキスト長を上書きできます（例：glimmer-q3-vision, Q3（画像入力）, glimmer-q3-vision, 16384）。",
+  "endpoints.ollamaHint":
+    "Ollama の既定コンテキスト長は 4,096 です。exceeds the available context size が出る場合は、ユーザー環境変数 OLLAMA_CONTEXT_LENGTH=32768 を設定して Ollama を再起動してください。",
   "endpoints.defaultModel": "既定のモデル",
   "endpoints.save": "接続先を保存",
   "endpoints.saved": "接続先を保存しました。",

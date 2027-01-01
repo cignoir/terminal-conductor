@@ -522,14 +522,24 @@ function parseModelsText(text: string): EndpointModel[] {
       const model = parts[0] ?? "";
       const label = parts[1] || model;
       const alias = parts[2] ?? "";
-      return { model, label, alias };
+      const rawCw = parts[3] ? Number(parts[3]) : undefined;
+      const contextWindow =
+        rawCw !== undefined && Number.isFinite(rawCw) && rawCw >= 1024
+          ? Math.round(rawCw)
+          : undefined;
+      return contextWindow ? { model, label, alias, contextWindow } : { model, label, alias };
     })
     .filter((m) => m.model.length > 0);
 }
 
 function formatModelsText(models: EndpointModel[]): string {
   return models
-    .map((m) => [m.model, m.label, m.alias].filter((x, i) => i < 2 || x).join(", "))
+    .map((m) => {
+      const cols = [m.model, m.label];
+      if (m.alias || m.contextWindow) cols.push(m.alias);
+      if (m.contextWindow) cols.push(String(m.contextWindow));
+      return cols.join(", ");
+    })
     .join("\n");
 }
 
@@ -563,7 +573,11 @@ function EndpointSettings() {
       setReasoningEffort("low");
       setServerKind("llama-router");
       setServerStart("G:\\workspace\\glimmer\\start-router.bat");
-      setModelsText("glimmer-q3, Q3（速い）, glimmer-q3\nglimmer-q4, Q4（質を優先）, glimmer-q4");
+      setModelsText(
+        "glimmer-q3, Q3（速い）, glimmer-q3\n" +
+          "glimmer-q4, Q4（質を優先）, glimmer-q4\n" +
+          "glimmer-q3-vision, Q3（画像入力）, glimmer-q3-vision, 16384",
+      );
       setDefaultModel("glimmer-q3");
     } else if (preset === "ollama") {
       setId("gemma4");
@@ -686,7 +700,14 @@ function EndpointSettings() {
               <div className="endpoints__info">
                 <strong>{ep.label}</strong> <span className="muted">({ep.id})</span>
                 <div className="muted endpoints__meta">
-                  {ep.baseUrl} · {ep.models.map((m) => m.label || m.model).join(", ")}
+                  {ep.baseUrl} ·{" "}
+                  {ep.models
+                    .map((m) =>
+                      m.contextWindow && m.contextWindow !== ep.contextWindow
+                        ? `${m.label || m.model} [${m.contextWindow}]`
+                        : m.label || m.model,
+                    )
+                    .join(", ")}
                 </div>
               </div>
               <div className="endpoints__btns">
@@ -721,7 +742,10 @@ function EndpointSettings() {
               <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="glimmer" />
             </Field>
           </div>
-          <Field label={t("endpoints.baseUrl")}>
+          <Field
+            label={t("endpoints.baseUrl")}
+            hint={baseUrl.includes(":11434") ? t("endpoints.ollamaHint") : undefined}
+          >
             <input
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
@@ -771,10 +795,14 @@ function EndpointSettings() {
           <Field label={t("endpoints.models")} hint={t("endpoints.modelsHint")}>
             <textarea
               className="endpoints__textarea"
-              rows={3}
+              rows={4}
               value={modelsText}
               onChange={(e) => setModelsText(e.target.value)}
-              placeholder={"glimmer-q3, Q3（速い）, glimmer-q3\nglimmer-q4, Q4（質を優先）, glimmer-q4"}
+              placeholder={
+                "glimmer-q3, Q3（速い）, glimmer-q3\n" +
+                "glimmer-q4, Q4（質を優先）, glimmer-q4\n" +
+                "glimmer-q3-vision, Q3（画像入力）, glimmer-q3-vision, 16384"
+              }
             />
           </Field>
           {parsedModels.length > 0 && (

@@ -1332,6 +1332,12 @@ select {
   background: rgba(224, 163, 58, 0.14);
 }
 
+.row__tag--local {
+  color: #82b4ff;
+  border-color: rgba(91, 141, 239, 0.4);
+  background: rgba(91, 141, 239, 0.14);
+}
+
 /* ---------- conversation search ---------- */
 
 .switcher--wide {

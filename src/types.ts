@@ -108,7 +108,16 @@ export type EndpointModel = {
   model: string;
   label: string;
   alias: string;
+  contextWindow?: number;
 };
+
+export function profileForModel(ep: Endpoint, model: string): string {
+  const m = ep.models.find((x) => x.model === model);
+  const cw = m?.contextWindow ?? ep.contextWindow;
+  if (cw === ep.contextWindow) return ep.id;
+  const slug = model.replace(/[^A-Za-z0-9_-]/g, "_");
+  return `${ep.id}--${slug}`;
+}
 
 export type ServerConfig =
   | { kind: "none" }

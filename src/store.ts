@@ -115,7 +115,7 @@ type Actions = {
   cycle: (dir: 1 | -1) => void;
   moveOpen: (id: string, dir: 1 | -1) => void;
   applyStatus: (u: StatusUpdate) => void;
-  applyProgramStatus: (paneId: string, p: ProgramStatus) => void;
+  applyProgramStatus: (paneId: string, p: ProgramStatus, endpointLabel?: string | null) => void;
   markExit: (paneId: string) => void;
   setAlive: (paneId: string, alive: boolean) => void;
   refreshGit: (id: string) => Promise<void>;
@@ -460,7 +460,13 @@ export const useStore = create<Store>((set, get) => ({
     set(patch);
   },
 
-  applyProgramStatus: (pid, p) => {
+  applyProgramStatus: (pid, p, endpointLabel) => {
+    if (endpointLabel !== undefined) {
+      const curLabel = get().paneEndpoint[pid] ?? null;
+      if (curLabel !== endpointLabel) {
+        set((s) => ({ paneEndpoint: { ...s.paneEndpoint, [pid]: endpointLabel } }));
+      }
+    }
     const status = statusFromProgram(p);
     if (!status) return;
     // "idle" follows "done"/"error" right away; keep showing the result until

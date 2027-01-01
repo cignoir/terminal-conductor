@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { lastActivity, lastMessage, projectStatus, useStore } from "../store";
-import type { Project } from "../types";
+import { type Project, paneId } from "../types";
 import { firstLine, matchScore, relativeTime } from "../util";
 import { StatusDot } from "./StatusBadge";
 import { confirmDialog } from "../confirm";
@@ -203,6 +203,9 @@ function ProjectRow({
   const t = useT();
   const active = useStore((s) => s.workspace.activeProjectId === project.id);
   const status = useStore((s) => projectStatus(s, project.id));
+  const localEndpoint = useStore((s) =>
+    open ? s.paneEndpoint[paneId(project.id, "claude")] : null,
+  );
   const unread = useStore((s) => !!s.unread[project.id]);
   const activity = useStore((s) => lastActivity(s, project.id));
   const message = useStore((s) => lastMessage(s, project.id));
@@ -248,8 +251,11 @@ function ProjectRow({
           <span className="row__time">{relativeTime(activity, t)}</span>
         </div>
         <div className="row__sub">{sub}</div>
-        {visibleTags.length > 0 && (
+        {(localEndpoint || visibleTags.length > 0) && (
           <div className="row__tags">
+            {localEndpoint && (
+              <span className="row__tag row__tag--local">{localEndpoint}</span>
+            )}
             {visibleTags.map((tag) => (
               <span key={tag} className="row__tag">
                 {tag}

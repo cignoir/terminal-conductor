@@ -159,13 +159,14 @@ impl Launcher {
                 continue;
             }
             // Endpoint id -> default model
+            let default_prof = ep.profile_for_model(&ep.default_model);
             cmd_init.push_str(&format!(
                 "@doskey {}=codex -p {} -m {} $*\r\n",
-                ep.id, ep.id, ep.default_model
+                ep.id, default_prof, ep.default_model
             ));
             ps_init.push_str(&format!(
                 "function global:{} {{ codex -p {} -m {} @args }}\r\n",
-                ep.id, ep.id, ep.default_model
+                ep.id, default_prof, ep.default_model
             ));
             // Per-model aliases
             for m in &ep.models {
@@ -176,13 +177,14 @@ impl Launcher {
                 {
                     continue;
                 }
+                let model_prof = ep.profile_for_model(&m.model);
                 cmd_init.push_str(&format!(
                     "@doskey {}=codex -p {} -m {} $*\r\n",
-                    m.alias, ep.id, m.model
+                    m.alias, model_prof, m.model
                 ));
                 ps_init.push_str(&format!(
                     "function global:{} {{ codex -p {} -m {} @args }}\r\n",
-                    m.alias, ep.id, m.model
+                    m.alias, model_prof, m.model
                 ));
             }
         }

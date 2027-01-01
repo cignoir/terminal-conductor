@@ -31,6 +31,10 @@ pub struct EndpointModel {
     pub label: String,
     #[serde(default)]
     pub alias: String,
+    /// Optional per-model `model_context_window` override (for example 16384 on
+    /// `glimmer-q3-vision` while text-only models on the same endpoint use 65536).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,6 +76,55 @@ impl Endpoint {
             None => format!("{} (local)", self.label),
         }
     }
+
+    pub fn context_window_for_model(&self, model: &str) -> u32 {
+        self.models
+            .iter()
+            .find(|m| m.model == model)
+            .and_then(|m| m.context_window)
+            .unwrap_or(self.context_window)
+    }
+
+    /// Codex `-p <profile>` name to use when running `model` on this endpoint.
+    /// Models that override `context_window` get a dedicated `<id>--<slug>`
+    /// profile file (still pointing at `model_provider = "<id>"`) so `-c` flags
+    /// are never needed.
+    pub fn profile_for_model(&self, model: &str) -> String {
+        let cw = self.context_window_for_model(model);
+        if cw == self.context_window {
+            return self.id.clone();
+        }
+        let slug: String = model
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        format!("{}--{}", self.id, slug)
+    }
+
+    /// All `(profile_name, toml_content)` files generated for this endpoint.
+    pub fn rendered_profiles(&self) -> Vec<(String, String)> {
+        let mut out = vec![(
+            self.id.clone(),
+            render_codex_profile_with(self, &self.default_model, self.context_window),
+        )];
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(self.id.clone());
+        for m in &self.models {
+            if let Some(cw) = m.context_window.filter(|&cw| cw != self.context_window) {
+                let prof = self.profile_for_model(&m.model);
+                if seen.insert(prof.clone()) {
+                    out.push((prof, render_codex_profile_with(self, &m.model, cw)));
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Safe characters for an endpoint id or shell alias.
@@ -101,6 +154,7 @@ fn is_reserved_alias(s: &str) -> bool {
 pub fn validate_endpoints(endpoints: &[Endpoint]) -> Result<(), String> {
     let mut ids = std::collections::HashSet::new();
     let mut aliases = std::collections::HashSet::new();
+    let mut profiles = std::collections::HashSet::new();
     for ep in endpoints {
         if !is_safe_alias(&ep.id) || is_reserved_alias(&ep.id) {
             return Err(format!("Invalid endpoint id: {:?}", ep.id));
@@ -110,6 +164,9 @@ pub fn validate_endpoints(endpoints: &[Endpoint]) -> Result<(), String> {
         }
         if !aliases.insert(ep.id.to_ascii_lowercase()) {
             return Err(format!("Duplicate alias: {}", ep.id));
+        }
+        if !profiles.insert(ep.id.to_ascii_lowercase()) {
+            return Err(format!("Conflicting Codex profile name: {}", ep.id));
         }
         if ep.label.trim().is_empty() {
             return Err(format!("Endpoint {} needs a label", ep.id));
@@ -132,9 +189,23 @@ pub fn validate_endpoints(endpoints: &[Endpoint]) -> Result<(), String> {
             return Err(format!("Endpoint {} needs at least one model", ep.id));
         }
         let mut has_default = false;
+        let mut seen_models = std::collections::HashSet::new();
         for m in &ep.models {
             if !is_safe_model_name(&m.model) {
                 return Err(format!("Invalid model name: {:?}", m.model));
+            }
+            if !seen_models.insert(m.model.as_str()) {
+                return Err(format!("Duplicate model {:?} in {}", m.model, ep.id));
+            }
+            if m.context_window.is_some_and(|cw| cw < 1024) {
+                return Err(format!(
+                    "contextWindow for model {} in {} must be at least 1024",
+                    m.model, ep.id
+                ));
+            }
+            let prof = ep.profile_for_model(&m.model);
+            if prof != ep.id && !profiles.insert(prof.to_ascii_lowercase()) {
+                return Err(format!("Conflicting Codex profile name: {prof}"));
             }
             if m.model == ep.default_model {
                 has_default = true;
@@ -166,11 +237,12 @@ pub fn validate_endpoints(endpoints: &[Endpoint]) -> Result<(), String> {
 }
 
 /// Shell command line to start a new Codex conversation on an endpoint.
-pub fn codex_start_line(endpoint_id: &str, model: &str) -> Result<String, String> {
-    if !is_safe_alias(endpoint_id) || !is_safe_model_name(model) {
+pub fn codex_start_line(ep: &Endpoint, model: &str) -> Result<String, String> {
+    if !is_safe_alias(&ep.id) || !is_safe_model_name(model) {
         return Err("Invalid endpoint id or model name".into());
     }
-    Ok(format!("codex -p {endpoint_id} -m {model}\r"))
+    let profile = ep.profile_for_model(model);
+    Ok(format!("codex -p {profile} -m {model}\r"))
 }
 
 /// Shell command line to resume a Codex conversation, adding `-p` / `-m` when
@@ -184,14 +256,15 @@ pub fn codex_resume_line(
     if !crate::history::is_safe_id(conversation_id) {
         return Err("Invalid conversation id".into());
     }
-    if let Some(prov) = provider {
-        if let Some(ep) = endpoints.iter().find(|e| e.id == prov) {
-            let m = model
-                .filter(|m| is_safe_model_name(m))
-                .unwrap_or(&ep.default_model);
-            if is_safe_alias(&ep.id) && is_safe_model_name(m) {
-                return Ok(format!("codex -p {} -m {} resume {}\r", ep.id, m, conversation_id));
-            }
+    if let Some(ep) = provider.and_then(|prov| endpoints.iter().find(|e| e.id == prov)) {
+        let m = model
+            .filter(|m| is_safe_model_name(m))
+            .unwrap_or(&ep.default_model);
+        if is_safe_alias(&ep.id) && is_safe_model_name(m) {
+            let profile = ep.profile_for_model(m);
+            return Ok(format!(
+                "codex -p {profile} -m {m} resume {conversation_id}\r"
+            ));
         }
     }
     Ok(format!("codex resume {conversation_id}\r"))
@@ -212,14 +285,26 @@ fn toml_escape(s: &str) -> String {
 
 /// Renders `~/.codex/<id>.config.toml` for one endpoint.
 pub fn render_codex_profile(ep: &Endpoint) -> String {
+    render_codex_profile_with(ep, &ep.default_model, ep.context_window)
+}
+
+fn render_codex_profile_with(ep: &Endpoint, model: &str, context_window: u32) -> String {
     let mut out = String::new();
     out.push_str(GENERATED_HEADER);
     out.push('\n');
-    out.push_str(&format!("model = \"{}\"\n", toml_escape(&ep.default_model)));
+    out.push_str(&format!("model = \"{}\"\n", toml_escape(model)));
     out.push_str(&format!("model_provider = \"{}\"\n", toml_escape(&ep.id)));
-    out.push_str(&format!("model_context_window = {}\n", ep.context_window));
-    if let Some(eff) = ep.reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!("model_reasoning_effort = \"{}\"\n", toml_escape(eff)));
+    out.push_str(&format!("model_context_window = {context_window}\n"));
+    if let Some(eff) = ep
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!(
+            "model_reasoning_effort = \"{}\"\n",
+            toml_escape(eff)
+        ));
     }
     out.push_str("web_search = \"disabled\"\n\n");
     out.push_str("[analytics]\nenabled = false\n\n");
@@ -256,9 +341,14 @@ fn sync_codex_profiles_in(dir: &Path, prev: &[Endpoint], next: &[Endpoint]) -> R
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("create codex dir: {e}"))?;
 
+    let next_files: Vec<(String, String)> = next
+        .iter()
+        .flat_map(|ep| ep.rendered_profiles())
+        .collect();
+
     // Check first so we don't partially write if a user-owned file conflicts.
-    for ep in next {
-        let path = dir.join(format!("{}.config.toml", ep.id));
+    for (prof_name, _) in &next_files {
+        let path = dir.join(format!("{prof_name}.config.toml"));
         if path.exists() && !is_generated_file(&path) {
             return Err(format!(
                 "{} already exists and was not created by Terminal Conductor; refusing to overwrite",
@@ -267,17 +357,18 @@ fn sync_codex_profiles_in(dir: &Path, prev: &[Endpoint], next: &[Endpoint]) -> R
         }
     }
 
-    for ep in next {
-        let path = dir.join(format!("{}.config.toml", ep.id));
-        let body = render_codex_profile(ep);
+    for (prof_name, body) in &next_files {
+        let path = dir.join(format!("{prof_name}.config.toml"));
         std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
     }
 
-    // Remove profile files for deleted endpoints, only if we generated them.
-    let next_ids: std::collections::HashSet<&str> = next.iter().map(|e| e.id.as_str()).collect();
-    for old in prev {
-        if !next_ids.contains(old.id.as_str()) {
-            let path = dir.join(format!("{}.config.toml", old.id));
+    // Remove profile files for deleted endpoints or removed per-model overrides,
+    // only if Terminal Conductor generated them.
+    let next_names: std::collections::HashSet<&str> =
+        next_files.iter().map(|(n, _)| n.as_str()).collect();
+    for (old_name, _) in prev.iter().flat_map(|ep| ep.rendered_profiles()) {
+        if !next_names.contains(old_name.as_str()) {
+            let path = dir.join(format!("{old_name}.config.toml"));
             if path.is_file() && is_generated_file(&path) {
                 let _ = std::fs::remove_file(&path);
             }
@@ -682,11 +773,19 @@ mod tests {
                     model: "glimmer-q3".into(),
                     label: "Q3（速い）".into(),
                     alias: "glimmer-q3".into(),
+                    context_window: None,
                 },
                 EndpointModel {
                     model: "glimmer-q4".into(),
                     label: "Q4（質を優先）".into(),
                     alias: "glimmer-q4".into(),
+                    context_window: None,
+                },
+                EndpointModel {
+                    model: "glimmer-q3-vision".into(),
+                    label: "Q3（画像入力）".into(),
+                    alias: "glimmer-q3-vision".into(),
+                    context_window: Some(16384),
                 },
             ],
             default_model: "glimmer-q3".into(),
@@ -738,6 +837,16 @@ mod tests {
             codex_resume_line("conv-1", Some("glimmer"), Some("glimmer-q4"), &eps).unwrap(),
             "codex -p glimmer -m glimmer-q4 resume conv-1\r"
         );
+        // Vision entry with overridden context_window (16384) uses its sub-profile
+        // while keeping `model_provider = "glimmer"`.
+        assert_eq!(
+            codex_resume_line("conv-2", Some("glimmer"), Some("glimmer-q3-vision"), &eps).unwrap(),
+            "codex -p glimmer--glimmer-q3-vision -m glimmer-q3-vision resume conv-2\r"
+        );
+        assert_eq!(
+            codex_start_line(&eps[0], "glimmer-q3-vision").unwrap(),
+            "codex -p glimmer--glimmer-q3-vision -m glimmer-q3-vision\r"
+        );
         assert_eq!(
             codex_resume_line("conv-1", Some("openai"), Some("gpt-5"), &eps).unwrap(),
             "codex resume conv-1\r"
@@ -746,6 +855,30 @@ mod tests {
             codex_resume_line("conv-1", None, None, &eps).unwrap(),
             "codex resume conv-1\r"
         );
+    }
+
+    #[test]
+    fn renders_and_cleans_up_per_model_context_window_subprofiles() {
+        let dir = std::env::temp_dir().join(format!("tc-ep-sub-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ep = sample_glimmer();
+        sync_codex_profiles_in(&dir, &[], std::slice::from_ref(&ep)).unwrap();
+
+        let base = std::fs::read_to_string(dir.join("glimmer.config.toml")).unwrap();
+        let sub = std::fs::read_to_string(dir.join("glimmer--glimmer-q3-vision.config.toml")).unwrap();
+        assert!(base.contains("model_context_window = 65536"));
+        assert!(sub.contains("model = \"glimmer-q3-vision\""));
+        assert!(sub.contains("model_provider = \"glimmer\""));
+        assert!(sub.contains("model_context_window = 16384"));
+
+        // Removing the vision model removes its sub-profile file on next sync.
+        let mut without_vision = ep.clone();
+        without_vision.models.retain(|m| m.model != "glimmer-q3-vision");
+        sync_codex_profiles_in(&dir, &[ep], &[without_vision]).unwrap();
+        assert!(dir.join("glimmer.config.toml").is_file());
+        assert!(!dir.join("glimmer--glimmer-q3-vision.config.toml").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

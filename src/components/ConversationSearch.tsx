@@ -7,7 +7,14 @@ import { confirmDialog } from "../confirm";
 import { t as translate, useT } from "../i18n";
 import { folderName, useStore } from "../store";
 import { getTerminal } from "../terminal/cache";
-import { type Agent, type Endpoint, type HistoryHit, type HistoryProgress, paneId } from "../types";
+import {
+  type Agent,
+  type Endpoint,
+  type HistoryHit,
+  type HistoryProgress,
+  paneId,
+  profileForModel,
+} from "../types";
 import { relativeTime } from "../util";
 import { Copy, FolderOpen } from "lucide-react";
 import { IconButton } from "./IconButton";
@@ -37,7 +44,8 @@ export function resumeCommand(hit: HistoryHit, endpoints: Endpoint[] = []): stri
         const ep = endpoints.find((e) => e.id === hit.provider);
         if (ep) {
           const model = hit.model || ep.defaultModel;
-          return `codex -p ${ep.id} -m ${model} resume ${hit.id}`;
+          const profile = profileForModel(ep, model);
+          return `codex -p ${profile} -m ${model} resume ${hit.id}`;
         }
       }
       return `codex resume ${hit.id}`;

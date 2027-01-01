@@ -102,15 +102,25 @@ export default function App() {
   useEffect(() => {
     const unsubs: Promise<() => void>[] = [];
     unsubs.push(
-      listen<StatusUpdate>("claude-status", (e) => useStore.getState().applyStatus(e.payload)),
+      listen<StatusUpdate>("claude-status", (e) => {
+        const st = useStore.getState();
+        if (st.paneEndpoint[e.payload.paneId]) {
+          st.set({ paneEndpoint: { ...st.paneEndpoint, [e.payload.paneId]: null } });
+        }
+        st.applyStatus(e.payload);
+      }),
     );
     unsubs.push(
       listen<{ paneId: string }>("pane-exit", (e) => useStore.getState().markExit(e.payload.paneId)),
     );
     unsubs.push(
-      listen<{ paneId: string; payload: string }>("program-status", (e) => {
+      listen<{ paneId: string; payload: string; endpointLabel?: string | null }>("program-status", (e) => {
         const status = parseOsc7501(e.payload.payload);
-        if (status) useStore.getState().applyProgramStatus(e.payload.paneId, status);
+        if (status) {
+          useStore
+            .getState()
+            .applyProgramStatus(e.payload.paneId, status, e.payload.endpointLabel ?? null);
+        }
       }),
     );
     unsubs.push(
