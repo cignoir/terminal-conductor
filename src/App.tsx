@@ -11,6 +11,7 @@ import "./App.css";
 import { api } from "./api";
 import { CloseDialog, ImportDialog, ProjectDialog, SettingsDialog, hideToTray } from "./components/Dialogs";
 import { ProjectView } from "./components/ProjectView";
+import { EmptyRecentProjects } from "./components/RecentProjects";
 import { launchModeFor } from "./components/TerminalPane";
 import { QuickSwitcher } from "./components/QuickSwitcher";
 import { ConversationSearch } from "./components/ConversationSearch";
@@ -24,7 +25,7 @@ import { parseOsc7501 } from "./terminal/osc7501";
 import { resolveLang, t as translateNow, useT } from "./i18n";
 import { focusTerminal, pasteFilesToTerminal, redrawTerminal, screenTextOf } from "./terminal/cache";
 import { refreshRemote, remoteApi } from "./remote";
-import { type EndpointProgress, type ImageItem, type StatusUpdate, paneId } from "./types";
+import { type EndpointProgress, type ImageItem, type ProjectUsage, type StatusUpdate, paneId } from "./types";
 
 async function setupNotifications() {
   let granted = await isPermissionGranted().catch(() => false);
@@ -165,6 +166,11 @@ export default function App() {
     );
     unsubs.push(listen("remote-changed", () => void refreshRemote()));
     unsubs.push(
+      listen<Record<string, ProjectUsage>>("usage-changed", (e) =>
+        useStore.getState().set({ usage: e.payload }),
+      ),
+    );
+    unsubs.push(
       listen<{ id: number; paneId: string }>("remote-screen-request", (e) =>
         void remoteApi.screenReply(e.payload.id, screenTextOf(e.payload.paneId)),
       ),
@@ -295,6 +301,7 @@ export default function App() {
                 ? t("empty.pickBody")
                 : t("empty.welcomeBody")}
             </p>
+            {hasProjects && <EmptyRecentProjects />}
             <div className="empty__actions">
               <button
                 className="btn btn--primary"

@@ -497,7 +497,7 @@ fn first_line(s: &str) -> String {
     line.chars().take(120).collect()
 }
 
-fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
+pub(crate) fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -767,7 +767,7 @@ fn first_file_uri(uris: &str) -> Option<String> {
 }
 
 /// All `file:///C:/...` entries of a JSON array of URIs, as local paths.
-fn file_uris(uris: &str) -> Vec<String> {
+pub(crate) fn file_uris(uris: &str) -> Vec<String> {
     let Ok(list) = serde_json::from_str::<Vec<String>>(uris) else {
         return Vec::new();
     };
@@ -785,7 +785,7 @@ fn file_uris(uris: &str) -> Vec<String> {
         .collect()
 }
 
-fn normalize_folder(path: &str) -> String {
+pub(crate) fn normalize_folder(path: &str) -> String {
     let s = path.replace('/', "\\");
     let trimmed = s.trim_end_matches('\\');
     if cfg!(windows) {
@@ -955,7 +955,7 @@ fn codex_session_meta_full(path: &Path) -> Option<(String, String, Option<String
     None
 }
 
-fn codex_session_meta(path: &Path) -> Option<(String, String)> {
+pub(crate) fn codex_session_meta(path: &Path) -> Option<(String, String)> {
     let (id, cwd, _) = codex_session_meta_full(path)?;
     Some((id, cwd))
 }
@@ -1196,7 +1196,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Parses "2026-11-11 04:06:49.7332096+00:00" (UTC) into Unix millis.
-fn parse_time_ms(s: &str) -> Option<i64> {
+pub(crate) fn parse_time_ms(s: &str) -> Option<i64> {
     let s = s.trim();
     let (date, rest) = s.split_once([' ', 'T'])?;
     let mut d = date.split('-').map(|x| x.parse::<i64>());

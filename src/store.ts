@@ -12,6 +12,8 @@ import {
   type ImageItem,
   type PaneRole,
   type Project,
+  type ProjectUsage,
+  type RecentSortMode,
   type SessionInfo,
   type Settings,
   type SideTab,
@@ -67,6 +69,10 @@ type State = {
   workspace: Workspace;
   settings: Settings;
   sessions: Record<string, SessionInfo>;
+  /** 30-day usage history per project id (backed by usage.json). */
+  usage: Record<string, ProjectUsage>;
+  /** Sort order in the recent/frequent project selector. */
+  recentSort: RecentSortMode;
   status: Record<string, ClaudeStatus>;
   alive: Record<string, boolean>;
   unread: Record<string, boolean>;
@@ -106,6 +112,7 @@ type Actions = {
   toggleGroupByTag: () => void;
   toggleGroupCollapsed: (group: string) => void;
   setEndpoints: (endpoints: Endpoint[]) => void;
+  setRecentSort: (mode: RecentSortMode) => void;
   setEndpointSelectedModel: (endpointId: string, model: string) => void;
   applyEndpointProgress: (p: EndpointProgress) => void;
   clearEndpointProgress: (paneId: string) => void;
@@ -202,15 +209,43 @@ export function projectIdOfPane(pid: string): string {
   return pid.slice(0, pid.lastIndexOf(":"));
 }
 
+const USAGE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function utcDayString(tsMs: number): string {
+  return new Date(tsMs).toISOString().slice(0, 10);
+}
+
+export function recordProjectUsage(
+  prev: Record<string, ProjectUsage>,
+  projectId: string,
+  nowMs: number,
+): Record<string, ProjectUsage> {
+  if (!projectId) return prev;
+  const day = utcDayString(nowMs);
+  const cutoffDay = utcDayString(nowMs - USAGE_WINDOW_MS);
+  const cur = prev[projectId];
+  const kept = (cur?.activeDays ?? []).filter((d) => d >= cutoffDay);
+  const hasDay = kept.includes(day);
+  const activeDays = hasDay ? kept : [...kept, day].sort();
+  const lastUsedAt = Math.max(cur?.lastUsedAt ?? 0, nowMs);
+  if (cur && cur.lastUsedAt === lastUsedAt && hasDay && kept.length === cur.activeDays.length) {
+    return prev;
+  }
+  return {
+    ...prev,
+    [projectId]: { lastUsedAt, activeDays },
+  };
+}
+
 export function lastActivity(
-  s: Pick<State, "sessions">,
+  s: Pick<State, "sessions"> & { usage?: Record<string, ProjectUsage> },
   projectId: string,
 ): number | undefined {
-  const a = s.sessions[paneId(projectId, "claude")]?.lastActivityAt;
-  const b = s.sessions[paneId(projectId, "shell")]?.lastActivityAt;
-  if (a === undefined) return b;
-  if (b === undefined) return a;
-  return Math.max(a, b);
+  const a = s.sessions[paneId(projectId, "claude")]?.lastActivityAt ?? 0;
+  const b = s.sessions[paneId(projectId, "shell")]?.lastActivityAt ?? 0;
+  const u = s.usage?.[projectId]?.lastUsedAt ?? 0;
+  const best = Math.max(a, b, u);
+  return best > 0 ? best : undefined;
 }
 
 export function lastMessage(
@@ -240,6 +275,14 @@ export const useStore = create<Store>((set, get) => ({
   workspace: { openProjectIds: [] },
   settings: DEFAULT_SETTINGS,
   sessions: {},
+  usage: {},
+  recentSort: (() => {
+    try {
+      return localStorage.getItem("tc.recentSort") === "recent" ? "recent" : "frequent";
+    } catch {
+      return "frequent";
+    }
+  })(),
   status: {},
   alive: {},
   unread: {},
@@ -271,6 +314,15 @@ export const useStore = create<Store>((set, get) => ({
   set: (patch) => set(patch),
 
   setEndpoints: (endpoints) => set({ endpoints }),
+
+  setRecentSort: (recentSort) => {
+    try {
+      localStorage.setItem("tc.recentSort", recentSort);
+    } catch {
+      /* ignore storage quota errors */
+    }
+    set({ recentSort });
+  },
 
   setEndpointSelectedModel: (endpointId, model) =>
     set((s) => {
@@ -328,6 +380,7 @@ export const useStore = create<Store>((set, get) => ({
       workspace,
       settings: { ...DEFAULT_SETTINGS, ...((d.settings as object) ?? {}) },
       sessions: d.sessions ?? {},
+      usage: d.usage ?? {},
       notes: readNotes(d.notes),
       endpoints: d.endpoints ?? [],
       alive,
@@ -354,8 +407,10 @@ export const useStore = create<Store>((set, get) => ({
     get().closeProject(id);
     set((s) => {
       const { [id]: _removed, ...notes } = s.notes;
-      return { projects: s.projects.filter((p) => p.id !== id), notes };
+      const { [id]: _removedUsage, ...usage } = s.usage;
+      return { projects: s.projects.filter((p) => p.id !== id), notes, usage };
     });
+    void api.usageForget(id).catch(() => {});
     // closeProject stops the panes gracefully; drop their state afterwards.
     void Promise.all(panes.map((p) => api.kill(p))).then(() =>
       panes.forEach((p) => void api.forget(p)),
@@ -363,6 +418,7 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   openProject: (id) => {
+    const now = Date.now();
     const ws = get().workspace;
     const open = ws.openProjectIds.includes(id)
       ? ws.openProjectIds
@@ -370,7 +426,9 @@ export const useStore = create<Store>((set, get) => ({
     set((s) => ({
       workspace: { ...s.workspace, openProjectIds: open, activeProjectId: id },
       unread: { ...s.unread, [id]: false },
+      usage: recordProjectUsage(s.usage, id, now),
     }));
+    void api.usageTouch(id).catch(() => {});
   },
 
   closeProject: (id) => {
@@ -422,6 +480,7 @@ export const useStore = create<Store>((set, get) => ({
     }),
 
   applyStatus: (u) => {
+    const now = Date.now();
     const s = get();
     const sessions = { ...s.sessions };
     const prev = sessions[u.paneId] ?? {};
@@ -430,10 +489,13 @@ export const useStore = create<Store>((set, get) => ({
       sessionId: u.sessionId ?? prev.sessionId,
       sessionTitle: u.sessionTitle ?? prev.sessionTitle,
       lastAssistantMessage: u.lastAssistantMessage ?? prev.lastAssistantMessage,
-      lastActivityAt: Date.now(),
+      lastActivityAt: now,
     };
-    const patch: Partial<State> = { sessions };
     const projectId = projectIdOfPane(u.paneId);
+    const patch: Partial<State> = {
+      sessions,
+      usage: recordProjectUsage(s.usage, projectId, now),
+    };
     if (u.status) {
       const before = s.status[u.paneId];
       patch.status = { ...s.status, [u.paneId]: u.status };

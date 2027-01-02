@@ -32,6 +32,7 @@ export type RemoteView = {
   locks: LockInfo[];
   lastAction: LastAction | null;
   logPath: string;
+  queuedByProject: Record<string, number>;
 };
 
 export type RemoteConfig = {
@@ -163,6 +164,10 @@ const ACTIONS = [
   "token_regenerated",
   "listener_started",
   "listener_stopped",
+  "message_queued",
+  "message_delivered",
+  "message_acked",
+  "message_expired",
 ] as const;
 
 export function actionText(action: string, t: Translate): string {

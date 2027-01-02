@@ -89,7 +89,7 @@ Tailscale の同じネットワークにある別のプログラム（別の PC 
 
 | 要求 | 内容 |
 |---|---|
-| `GET /sessions` | ペインの一覧とロック。許可したペインは AI の種類、状態、最後の返答も |
+| `GET /sessions` | ペインの一覧とロック（許可したペインは AI の種類、状態、最後の返答、`queuedMessages`・`unreadMessages` も）、および未配送キューを持つプロジェクト一覧 `queuedInboxes`（閉じていてセッション未起動のプロジェクトも含む） |
 | `POST /sessions/{id}/lock` | ロックを取る。`lease` と `expiresAt` を返す |
 | `POST /sessions/{id}/lock/heartbeat` | 延長（`{"lease": …}`） |
 | `DELETE /sessions/{id}/lock` | 解放（`{"lease": …}` か `?lease=`） |
@@ -98,12 +98,18 @@ Tailscale の同じネットワークにある別のプログラム（別の PC 
 | `GET /sessions/{id}/media` | そのプロジェクトのメディアパネルの一覧。`id`・`kind`（image・video・audio・html）・`name`・`path`・`size`・`modified`・`foundAt`（許可したペインで AI が動いている間） |
 | `GET /sessions/{id}/media/{mediaId}` | 一覧の画像をそのまま返す。`?size=thumb` で縮小版。画像以外は断る（415） |
 | `GET /sessions/{id}/output?since=n` | `n` バイト目からの生の出力（base64。`start`・`end`・`truncated` 付き。許可したペインで AI が動いている間）。AI を起動する前にペインに出ていた分も含むことがある |
-| `POST /sessions/{idOrName}/messages` | キュー付きメッセージ送信（`{"text": "…", "from": "…"}`）。宛先が `working` の間は保持し、`idle` / `done` で自動入力・送信 |
-| `GET /sessions/{idOrName}/messages` | メッセージ一覧と `unreadCount`（`?unread=1` または `?status=unread\|queued\|delivered\|acked\|all`） |
+| `POST /sessions/{idOrName}/messages` | キュー付きメッセージ送信（`{"text": "…", "from": "…"}`）。`deliveryState`（`delivering`／`queued_busy`／`queued_no_session`）と `notice` を返す |
+| `GET /sessions/{idOrName}/messages` | メッセージ一覧と `unreadCount`（`?unread=1` または `?status=unread\|queued\|delivered\|acked\|expired\|all`） |
 | `POST /sessions/{idOrName}/messages/{msgId}/ack` | メッセージを既読（`acked`）にする（`POST /sessions/{idOrName}/messages/ack` に `{"all": true}` でも一括既読可） |
-| `GET /messages/{msgId}` | 指定メッセージの配送・既読状態を取得 |
+| `GET /messages/{msgId}` | 指定メッセージの配送・既読・期限切れ状態を取得 |
 
 `{id}` / `{idOrName}` には `paneId`（`<uuid>:claude`）のほかプロジェクト名も指定できます。また同じ PC 上のセッション同士は、Tailscale 設定なしで内蔵 MCP サーバー（`terminal-conductor.exe mcp`）および各ペインに自動定義される `tc-msg` コマンドで直接やりとりできます（**設定 → メッセージ連携** から共有スキルの配置と MCP 登録をワンクリックで行えます。詳細は [`skills/conductor-messaging/SKILL.md`](skills/conductor-messaging/SKILL.md) 参照）。
+
+セッション間メッセージの保持・配送仕様：
+
+- **不在時の保持と起動時自動配送**：登録済みプロジェクト宛てのメッセージは、宛先セッションが閉じていたり AI 未起動のときもプロジェクト単位の受け箱（`messages.json`）に保持されます（送信時に `deliveryState: "queued_no_session"` を返し、左サイドバーのプロジェクト行に `✉ 件数` バッジを表示）。その後、対象プロジェクトで AI セッションが起動して `idle` / `done` かつ入力ロックが空いた時点で、古い順（FIFO）に 1 ターン 1 通ずつ自動入力・送信されます。
+- **`ack` による重複注入スキップ**：複数件たまっている間に受信側が `check_messages` 等で未配送（`queued`）分も確認して先に `ack` した場合、`queued → acked` となって次ターンの自動打鍵はスキップされます。
+- **保持期間と件数上限**：未配送（`queued`）メッセージの自動配送有効期間は **7 日間** です。7 日を超えた古い未配送分は `expired` となり起動時の自動打鍵だけが止まります（本文の確認は引き続き可能）。1 プロジェクトあたりの未配送上限は **50 件**（超過時は既存分を捨てず `queue_full` エラーを返却）、既読・期限切れ履歴は最新 500 件まで保持します。
 
 ロックの取得・解放、入力、断った要求（トークン違いを含む）を、設定と同じフォルダの `remote-log.jsonl` に記録します。「リモート」タブの **すべて止める** で、すべてのロックを外して待ち受けを止めます。
 

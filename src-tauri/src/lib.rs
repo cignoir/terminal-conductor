@@ -21,6 +21,7 @@ use tc_core::images::{ImageItem, ImageRegistry};
 use tc_core::pty::{PaneEvents, PtyManager};
 use tc_core::status::{HookMessage, StatusUpdate, interpret};
 use tc_core::store::{SessionInfo, SessionStore, load_json, now_ms, save_json};
+use tc_core::usage::{ProjectUsage, UsageStore, pane_project_id};
 
 pub use tc_core::hook::run_hook_client;
 pub use tc_core::messaging::{
@@ -31,6 +32,7 @@ pub use tc_core::messaging::{
 struct AppState {
     pty: PtyManager,
     sessions: Arc<Mutex<SessionStore>>,
+    usage: Arc<Mutex<UsageStore>>,
     launcher: Launcher,
     data_dir: PathBuf,
     /// The conversation search index. Lives in the local (non-roaming)
@@ -258,6 +260,7 @@ struct EventBridge {
     scans: ImageScans,
     pane_cwds: Arc<Mutex<std::collections::HashMap<String, String>>>,
     endpoints: Arc<Mutex<Vec<Endpoint>>>,
+    usage: Arc<Mutex<UsageStore>>,
     remote: Arc<remote::Remote>,
 }
 
@@ -279,6 +282,9 @@ struct ProgramStatusEvent {
 impl PaneEvents for EventBridge {
     fn on_program_status(&self, pane_id: &str, payload: &str) {
         self.remote.on_program_status(pane_id, payload);
+        if let Some(project_id) = pane_project_id(pane_id) {
+            self.usage.lock().touch(project_id, now_ms() as i64, false);
+        }
         let fields = tc_core::remote::program_fields(payload);
         let app_kind = fields.get("app").copied();
         let mut endpoint_label = None;
@@ -346,6 +352,7 @@ struct InitData {
     settings: Value,
     notes: Value,
     sessions: std::collections::HashMap<String, SessionInfo>,
+    usage: std::collections::BTreeMap<String, ProjectUsage>,
     endpoints: Vec<Endpoint>,
 }
 
@@ -369,6 +376,22 @@ fn file(state: &AppState, name: &str) -> PathBuf {
 
 #[tauri::command]
 fn app_init(state: State<'_, AppState>) -> InitData {
+    let projects = load_json(&file(&state, "projects.json")).unwrap_or(Value::Null);
+    let sessions = state.sessions.lock().map.clone();
+    let now = now_ms() as i64;
+    let usage = {
+        let needs_backfill = !state.usage.lock().is_backfilled();
+        if needs_backfill {
+            let entries = tc_core::messaging::projects_from_value(&projects);
+            let messages = state.remote.all_messages();
+            let sources = Sources::detect();
+            state
+                .usage
+                .lock()
+                .backfill_from_sources(&entries, &sessions, &messages, &sources, now);
+        }
+        state.usage.lock().snapshot(now)
+    };
     InitData {
         data_dir: state.data_dir.to_string_lossy().to_string(),
         claude_path: state
@@ -376,13 +399,24 @@ fn app_init(state: State<'_, AppState>) -> InitData {
             .claude_exe
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
-        projects: load_json(&file(&state, "projects.json")).unwrap_or(Value::Null),
+        projects,
         workspace: load_json(&file(&state, "workspace.json")).unwrap_or(Value::Null),
         settings: load_json(&file(&state, "settings.json")).unwrap_or(Value::Null),
         notes: load_json(&file(&state, "notes.json")).unwrap_or(Value::Null),
-        sessions: state.sessions.lock().map.clone(),
+        sessions,
+        usage,
         endpoints: state.endpoints.lock().clone(),
     }
+}
+
+#[tauri::command]
+fn usage_touch(state: State<'_, AppState>, project_id: String) {
+    state.usage.lock().touch(&project_id, now_ms() as i64, true);
+}
+
+#[tauri::command]
+fn usage_forget(state: State<'_, AppState>, project_id: String) {
+    state.usage.lock().forget(&project_id);
 }
 
 #[tauri::command]
@@ -1141,6 +1175,9 @@ fn on_hook(
             .then(|| msg.payload.get("last_assistant_message").and_then(|v| v.as_str()))
             .flatten();
         state.remote.on_hook(&update.pane_id, status.as_deref(), reply);
+        if let Some(project_id) = pane_project_id(&update.pane_id) {
+            state.usage.lock().touch(project_id, now_ms() as i64, false);
+        }
     }
     // Subagent hooks carry no session id (see interpret).
     if let Some(id) = &update.session_id {
@@ -1289,6 +1326,7 @@ fn shutdown_gracefully(state: &AppState) {
     let panes = state.pty.alive_panes();
     stop_panes(state, &panes);
     state.sessions.lock().save();
+    state.usage.lock().save_if_dirty();
     state.pty.kill_all();
     state.servers.kill_all();
 }
@@ -1358,12 +1396,15 @@ pub fn run() {
             let sessions = Arc::new(Mutex::new(SessionStore::open(
                 data_dir.join("sessions.json"),
             )));
+            let usage = Arc::new(Mutex::new(UsageStore::open(
+                data_dir.join("usage.json"),
+            )));
             let handle = app.handle().clone();
             let images = Arc::new(Mutex::new(ImageRegistry::default()));
             let pane_cwds = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let endpoints = Arc::new(Mutex::new(loaded_endpoints));
             let servers = Arc::new(ServerManager::default());
-            let remote = remote::Remote::new(data_dir.clone());
+            let remote = remote::Remote::new(data_dir.clone(), usage.clone());
             let image_scans = ImageScans::start(handle.clone(), images.clone());
             {
                 let sessions = sessions.clone();
@@ -1379,9 +1420,11 @@ pub fn run() {
                     scans: image_scans.clone(),
                     pane_cwds: pane_cwds.clone(),
                     endpoints: endpoints.clone(),
+                    usage: usage.clone(),
                     remote: remote.clone(),
                 })),
                 sessions,
+                usage,
                 launcher,
                 data_dir,
                 history_path,
@@ -1414,6 +1457,7 @@ pub fn run() {
             tauri::WindowEvent::Destroyed => {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
                     state.sessions.lock().save();
+                    state.usage.lock().save_if_dirty();
                     state.pty.kill_all();
                     state.servers.kill_all();
                 }
@@ -1426,6 +1470,8 @@ pub fn run() {
             updater::updater_install,
             app_init,
             save_doc,
+            usage_touch,
+            usage_forget,
             pane_ensure,
             claude_launch,
             claude_resume_info,

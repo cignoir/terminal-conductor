@@ -10,6 +10,7 @@ import { useT } from "../i18n";
 import { FolderOpen, Images, Info, MessageSquarePlus, NotebookPen, Pencil, RadioTower, RefreshCw } from "lucide-react";
 import { IconButton } from "./IconButton";
 import { ImagePanel } from "./ImagePanel";
+import { ProjectNamePicker } from "./RecentProjects";
 
 export function ProjectView({ project }: { project: Project }) {
   const t = useT();
@@ -119,8 +120,7 @@ function ProjectHeader({ project }: { project: Project }) {
   return (
     <header className="phead">
       <div className="phead__row">
-        <span className="phead__dot" style={{ background: project.color }} />
-        <h1 className="phead__name">{project.name}</h1>
+        <ProjectNamePicker project={project} />
         <StatusBadge status={status} />
         {localEndpoint && <span className="chip chip--local">{localEndpoint}</span>}
         {git?.branch && (

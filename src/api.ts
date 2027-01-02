@@ -8,6 +8,7 @@ import type {
   ImageItem,
   LaunchMode,
   MessagingSetupView,
+  ProjectUsage,
   ResumeInfo,
   SessionInfo,
   ShellName,
@@ -21,6 +22,7 @@ export type InitData = {
   settings: unknown;
   notes: unknown;
   sessions: Record<string, SessionInfo>;
+  usage: Record<string, ProjectUsage>;
   endpoints: Endpoint[];
 };
 
@@ -30,6 +32,10 @@ export const api = {
   init: () => invoke<InitData>("app_init"),
   saveDoc: (name: "projects" | "workspace" | "settings" | "notes", value: unknown) =>
     invoke<void>("save_doc", { name, value }),
+  usageTouch: (projectId: string) =>
+    invoke<void>("usage_touch", { projectId }),
+  usageForget: (projectId: string) =>
+    invoke<void>("usage_forget", { projectId }),
   ensure: (args: {
     paneId: string;
     cwd: string;

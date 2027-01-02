@@ -92,6 +92,13 @@ export type SessionInfo = {
   lastActivityAt?: number;
 };
 
+export type ProjectUsage = {
+  lastUsedAt: number;
+  activeDays: string[];
+};
+
+export type RecentSortMode = "frequent" | "recent";
+
 export type GitInfo = {
   branch: string | null;
   ahead: number;

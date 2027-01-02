@@ -13,6 +13,7 @@ pub mod remote;
 pub mod pty;
 pub mod status;
 pub mod store;
+pub mod usage;
 
 /// File paths currently on the Windows clipboard (`CF_HDROP`, e.g. copied in
 /// Explorer). Returns an empty list if the clipboard holds text, an image, or

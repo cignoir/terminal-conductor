@@ -9,6 +9,7 @@ export function QuickSwitcher() {
   const projects = useStore((s) => s.projects);
   const openIds = useStore((s) => s.workspace.openProjectIds);
   const sessions = useStore((s) => s.sessions);
+  const usage = useStore((s) => s.usage);
   const status = useStore((s) => s.status);
   const set = useStore((s) => s.set);
   const activate = useStore((s) => s.activate);
@@ -29,14 +30,14 @@ export function QuickSwitcher() {
           p.summary?.text ?? "",
           p.path,
         ]),
-        activity: lastActivity({ sessions }, p.id) ?? 0,
+        activity: lastActivity({ sessions, usage }, p.id) ?? 0,
       }))
       .filter((r) => r.score >= 0);
     scored.sort((a, b) =>
       query ? b.score - a.score || b.activity - a.activity : b.activity - a.activity,
     );
     return scored.slice(0, 50);
-  }, [projects, query, sessions]);
+  }, [projects, query, sessions, usage]);
 
   const close = () => set({ switcherOpen: false });
   const choose = (id: string) => {

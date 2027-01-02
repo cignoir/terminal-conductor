@@ -206,6 +206,7 @@ function ProjectRow({
   const localEndpoint = useStore((s) =>
     open ? s.paneEndpoint[paneId(project.id, "claude")] : null,
   );
+  const queuedMessages = useStore((s) => s.remote?.queuedByProject?.[project.id] ?? 0);
   const unread = useStore((s) => !!s.unread[project.id]);
   const activity = useStore((s) => lastActivity(s, project.id));
   const message = useStore((s) => lastMessage(s, project.id));
@@ -245,6 +246,14 @@ function ProjectRow({
         <div className="row__line">
           <StatusDot status={open ? status : undefined} unread={unread} />
           <span className="row__name">{project.name}</span>
+          {queuedMessages > 0 && (
+            <span
+              className="row__mail"
+              title={t("sidebar.queuedMessages", { count: queuedMessages })}
+            >
+              ✉ {queuedMessages}
+            </span>
+          )}
           {index !== undefined && index < 9 && (
             <span className="row__key">^{index + 1}</span>
           )}

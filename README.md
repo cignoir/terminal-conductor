@@ -89,7 +89,7 @@ What the client can and can't do:
 
 | Request | Does |
 |---|---|
-| `GET /sessions` | Panes and their locks; for allowed panes also the AI, its status and last reply |
+| `GET /sessions` | Panes and their locks (for allowed panes also the AI, status, last reply, `queuedMessages` and `unreadMessages`), plus `queuedInboxes` for projects (including closed/offline ones) with undelivered messages |
 | `POST /sessions/{id}/lock` | Take the lock; returns `lease` and `expiresAt` |
 | `POST /sessions/{id}/lock/heartbeat` | Renew (`{"lease": …}`) |
 | `DELETE /sessions/{id}/lock` | Release (`{"lease": …}` or `?lease=`) |
@@ -98,12 +98,12 @@ What the client can and can't do:
 | `GET /sessions/{id}/media` | The project's media panel: `id`, `kind` (image, video, audio, html), `name`, `path`, `size`, `modified`, `foundAt` (allowed panes, while an AI runs) |
 | `GET /sessions/{id}/media/{mediaId}` | An image from that list, as is; `?size=thumb` for a thumbnail. Other kinds are refused (415) |
 | `GET /sessions/{id}/output?since=n` | Raw output from byte `n` (base64, with `start`, `end`, `truncated`; allowed panes, while an AI runs). It may include what the pane showed before the AI started |
-| `POST /sessions/{idOrName}/messages` | Queue a message `{"text": "…", "from": "…"}` for push delivery once the target AI becomes `idle`/`done` |
-| `GET /sessions/{idOrName}/messages` | List messages (`?unread=1` or `?status=unread\|queued\|delivered\|acked\|all`) and `unreadCount` |
+| `POST /sessions/{idOrName}/messages` | Queue a message `{"text": "…", "from": "…"}`; returns `deliveryState` (`delivering` / `queued_busy` / `queued_no_session`) and `notice` |
+| `GET /sessions/{idOrName}/messages` | List messages (`?unread=1` or `?status=unread\|queued\|delivered\|acked\|expired\|all`) and `unreadCount` |
 | `POST /sessions/{idOrName}/messages/{msgId}/ack` | Mark a message as `acked` (or `POST /sessions/{idOrName}/messages/ack` with `{"all": true}`) |
-| `GET /messages/{msgId}` | Delivery / ack status of a queued message |
+| `GET /messages/{msgId}` | Delivery / ack / expired status of a queued message |
 
-`{id}` / `{idOrName}` accepts either a `paneId` (`<uuid>:claude`) or a project name. Local panes on the same PC can also talk to each other directly without Tailscale using the built-in stdio MCP server (`terminal-conductor.exe mcp`) or the `tc-msg` shell command (install the shared skill and register MCP in one click from **Settings → Messaging**; see [`skills/conductor-messaging/SKILL.md`](skills/conductor-messaging/SKILL.md)).
+`{id}` / `{idOrName}` accepts either a `paneId` (`<uuid>:claude`) or a project name. Messages to closed/offline registered projects are held in `messages.json` (up to 50 queued per project, shown as an `✉ count` badge in the sidebar) and auto-delivered in FIFO order (one per turn) within a 7-day TTL once a session starts; older undelivered messages transition to `expired` (auto-injection stops, text remains readable), and acknowledging a still-`queued` message skips duplicate injection. Local panes on the same PC can also talk to each other directly without Tailscale using the built-in stdio MCP server (`terminal-conductor.exe mcp`) or the `tc-msg` shell command (install the shared skill and register MCP in one click from **Settings → Messaging**; see [`skills/conductor-messaging/SKILL.md`](skills/conductor-messaging/SKILL.md)).
 
 Every lock, release and input, and every refused request (wrong token included), is written to `remote-log.jsonl` next to the settings. **Stop everything** in the Remote tab ends all holds and stops listening.
 

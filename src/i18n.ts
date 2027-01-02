@@ -41,6 +41,7 @@ const en = {
   "sidebar.moveUp": "Move up",
   "sidebar.moveDown": "Move down",
   "sidebar.close": "Close (stops its processes)",
+  "sidebar.queuedMessages": "{count} queued message(s) waiting in project inbox",
   "sidebar.confirmClose":
     "Close {name}?\nIts processes will be stopped. The Claude conversation resumes the next time you open it.",
 
@@ -69,6 +70,16 @@ const en = {
   "pane.continueTip": "Continue this folder's latest conversation",
   "pane.newClaudeTip": "Start Claude with a new conversation",
   "project.edit": "Edit",
+
+  // Recent / frequent projects quick selector
+  "recent.triggerTip": "Switch to a recent or frequently used project (past 30 days)",
+  "recent.title": "Past 30 days",
+  "recent.sortFrequent": "Frequent",
+  "recent.sortRecent": "Recent",
+  "recent.daysCount": "{n}d",
+  "recent.daysTip": "Active on {n} day(s) in the past 30 days",
+  "recent.empty": "No projects used in the past 30 days yet.",
+  "recent.searchAll": "Search all projects (Ctrl+K)",
 
   // Image panel
   "images.title": "Media",
@@ -118,6 +129,10 @@ const en = {
   "remote.action.token_regenerated": "new token",
   "remote.action.listener_started": "started listening",
   "remote.action.listener_stopped": "stopped listening",
+  "remote.action.message_queued": "queued message",
+  "remote.action.message_delivered": "delivered message",
+  "remote.action.message_acked": "acknowledged message",
+  "remote.action.message_expired": "message expired",
   "remote.openLog": "Show the log",
   "remote.stopAll": "Stop everything",
   "remote.stopConfirm": "End all of {name}'s locks and stop listening?",
@@ -422,6 +437,7 @@ const ja: Record<MessageKey, string> = {
   "sidebar.moveUp": "上へ",
   "sidebar.moveDown": "下へ",
   "sidebar.close": "閉じる（プロセスを終了）",
+  "sidebar.queuedMessages": "未配送メッセージ {count} 件（セッション起動・待機時に自動配送）",
   "sidebar.confirmClose":
     "{name} を閉じますか？\n実行中のプロセスは終了します。Claude の会話は次に開いたときに再開できます。",
 
@@ -448,6 +464,16 @@ const ja: Record<MessageKey, string> = {
   "pane.continueTip": "このフォルダの直前の会話を続ける",
   "pane.newClaudeTip": "新しい会話で Claude を起動する",
   "project.edit": "編集",
+
+  // よく使うプロジェクト（直近30日）セレクタ
+  "recent.triggerTip": "直近30日でよく使うプロジェクトへ切り替え",
+  "recent.title": "直近30日のプロジェクト",
+  "recent.sortFrequent": "よく使う順",
+  "recent.sortRecent": "最近順",
+  "recent.daysCount": "{n}日",
+  "recent.daysTip": "直近30日のうち {n} 日稼働",
+  "recent.empty": "直近30日に使用履歴のあるプロジェクトはまだありません。",
+  "recent.searchAll": "すべてのプロジェクトを検索 (Ctrl+K)",
 
   // 画像パネル
   "images.title": "メディア",
@@ -497,6 +523,10 @@ const ja: Record<MessageKey, string> = {
   "remote.action.token_regenerated": "トークンを作り直した",
   "remote.action.listener_started": "待ち受け開始",
   "remote.action.listener_stopped": "待ち受け停止",
+  "remote.action.message_queued": "メッセージ受付",
+  "remote.action.message_delivered": "メッセージ配送",
+  "remote.action.message_acked": "メッセージ既読",
+  "remote.action.message_expired": "メッセージ期限切れ",
   "remote.openLog": "ログを表示",
   "remote.stopAll": "すべて止める",
   "remote.stopConfirm": "{name} のロックをすべて終わらせて、待ち受けを止めますか？",

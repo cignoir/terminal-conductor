@@ -14,8 +14,17 @@ use std::time::{Duration, Instant};
 /// Environment variable set on every pane with the running instance's RPC pipe.
 pub const RPC_PIPE_ENV: &str = "TC_RPC_PIPE";
 
-/// Maximum number of acknowledged messages retained on disk.
+/// Maximum number of terminal (`acked` / `expired`) messages retained on disk.
 pub const MAX_ACKED_HISTORY: usize = 500;
+
+/// Maximum number of undelivered (`queued`) messages allowed per target project.
+pub const MAX_QUEUED_PER_PROJECT: usize = 50;
+
+/// How long an undelivered (`queued`) message remains eligible for automatic
+/// push injection when the target session starts (7 days). Older queued
+/// messages transition to `expired` so stale instructions never auto-execute,
+/// while their text remains readable.
+pub const QUEUED_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Minimum wait before auto-delivering a second message to the same pane when
 /// no new `idle`/`done` status event has arrived yet after the previous delivery.
@@ -32,11 +41,16 @@ pub enum MessageStatus {
     Queued,
     Delivered,
     Acked,
+    Expired,
 }
 
 impl MessageStatus {
     pub fn is_unread(self) -> bool {
         matches!(self, Self::Queued | Self::Delivered)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Acked | Self::Expired)
     }
 }
 
@@ -46,6 +60,7 @@ pub enum MessageFilter {
     Queued,
     Delivered,
     Acked,
+    Expired,
     All,
 }
 
@@ -56,6 +71,7 @@ impl MessageFilter {
             Some("queued") => Self::Queued,
             Some("delivered") => Self::Delivered,
             Some("acked" | "read") => Self::Acked,
+            Some("expired") => Self::Expired,
             Some("all") => Self::All,
             _ => default,
         }
@@ -67,6 +83,7 @@ impl MessageFilter {
             Self::Queued => st == MessageStatus::Queued,
             Self::Delivered => st == MessageStatus::Delivered,
             Self::Acked => st == MessageStatus::Acked,
+            Self::Expired => st == MessageStatus::Expired,
             Self::All => true,
         }
     }
@@ -95,12 +112,15 @@ pub struct SessionMessage {
     pub delivered_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acked_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectEntry {
     pub id: String,
     pub name: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +155,11 @@ pub fn projects_from_value(doc: &Value) -> Vec<ProjectEntry> {
                     Some(ProjectEntry {
                         id: p.get("id")?.as_str()?.to_string(),
                         name: p.get("name")?.as_str()?.to_string(),
+                        path: p
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
                     })
                 })
                 .collect()
@@ -236,10 +261,13 @@ pub fn resolve_target(
     Err(ResolveError::UnknownSession)
 }
 
-/// Resolves the sender display name and optional `paneId`.
-pub fn resolve_sender(
+/// Resolves the sender display name and optional `paneId`, falling back to
+/// matching `caller_cwd` against registered project folders when `TC_PANE_ID`
+/// is unavailable (for example when an MCP server is hosted by a shared daemon).
+pub fn resolve_sender_with_cwd(
     projects: &[ProjectEntry],
     caller_pane: Option<&str>,
+    caller_cwd: Option<&str>,
     explicit_from: Option<&str>,
     fallback: &str,
 ) -> (String, Option<String>) {
@@ -264,12 +292,73 @@ pub fn resolve_sender(
         }
         return (p.clone(), pane);
     }
+    if let Some(cwd) = caller_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = |s: &str| s.trim_end_matches(['\\', '/']).replace('\\', "/").to_lowercase();
+        let cwd_n = norm(cwd);
+        // Prefer exact or deepest matching project path.
+        let mut best: Option<&ProjectEntry> = None;
+        for proj in projects {
+            if proj.path.is_empty() {
+                continue;
+            }
+            let pn = norm(&proj.path);
+            if (cwd_n == pn || cwd_n.starts_with(&format!("{pn}/")))
+                && best.is_none_or(|b| pn.len() > norm(&b.path).len())
+            {
+                best = Some(proj);
+            }
+        }
+        if let Some(proj) = best {
+            return (proj.name.clone(), Some(format!("{}:claude", proj.id)));
+        }
+    }
     let fb = if fallback.trim().is_empty() {
         "external"
     } else {
         fallback.trim()
     };
     (fb.chars().take(80).collect(), None)
+}
+
+pub fn resolve_sender(
+    projects: &[ProjectEntry],
+    caller_pane: Option<&str>,
+    explicit_from: Option<&str>,
+    fallback: &str,
+) -> (String, Option<String>) {
+    resolve_sender_with_cwd(projects, caller_pane, None, explicit_from, fallback)
+}
+
+/// Classifies immediate delivery expectations for the sender right when a
+/// message is queued (`delivering`, `queued_busy`, or `queued_no_session`).
+pub fn classify_delivery_state(
+    to_label: &str,
+    msg_id: &str,
+    recipient_ai: Option<&str>,
+    recipient_status: &str,
+    lock_is_free: bool,
+    queued_ahead: usize,
+) -> (&'static str, String) {
+    if recipient_ai.is_none() || matches!(recipient_status, "offline" | "exited") {
+        (
+            "queued_no_session",
+            format!(
+                "宛先 '{to_label}' は現在セッション未起動です。メッセージ ({msg_id}) はプロジェクトの受け箱に保存され（保持期間7日）、セッション起動時に自動配送されます。すぐには返信されないため、即時の返答待ちでブロックしないでください。"
+            ),
+        )
+    } else if matches!(recipient_status, "idle" | "done") && lock_is_free && queued_ahead == 0 {
+        (
+            "delivering",
+            format!("宛先 '{to_label}' は待機中 ({recipient_status}) のため、ただちに自動配送します。"),
+        )
+    } else {
+        (
+            "queued_busy",
+            format!(
+                "宛先 '{to_label}' は現在作業中またはロック中 ({recipient_status}) です。受け箱に保持され、手が空き次第 (idle/done) 自動配送されます。"
+            ),
+        )
+    }
 }
 
 /// Percent-decodes a URL path segment (e.g. `%3A` -> `:`, UTF-8 project names).
@@ -360,6 +449,10 @@ impl MessageStore {
         }
     }
 
+    pub fn all_messages(&self) -> &[SessionMessage] {
+        &self.messages
+    }
+
     pub fn in_memory() -> Self {
         Self {
             path: None,
@@ -379,23 +472,48 @@ impl MessageStore {
     }
 
     fn prune(&mut self) {
-        let acked_total = self
+        let terminal_total = self
             .messages
             .iter()
-            .filter(|m| m.status == MessageStatus::Acked)
+            .filter(|m| m.status.is_terminal())
             .count();
-        if acked_total <= MAX_ACKED_HISTORY {
+        if terminal_total <= MAX_ACKED_HISTORY {
             return;
         }
-        let mut to_drop = acked_total - MAX_ACKED_HISTORY;
+        let mut to_drop = terminal_total - MAX_ACKED_HISTORY;
         self.messages.retain(|m| {
-            if m.status == MessageStatus::Acked && to_drop > 0 {
+            if m.status.is_terminal() && to_drop > 0 {
                 to_drop -= 1;
                 false
             } else {
                 true
             }
         });
+    }
+
+    /// Transitions any `Queued` message older than `QUEUED_TTL_MS` (7 days) to
+    /// `Expired` so stale instructions are never auto-injected on startup while
+    /// keeping the message text readable.
+    pub fn expire_stale(&mut self, now: u64) -> Vec<SessionMessage> {
+        let mut expired = Vec::new();
+        for m in &mut self.messages {
+            if m.status == MessageStatus::Queued
+                && now.saturating_sub(m.created_at) > QUEUED_TTL_MS
+            {
+                m.status = MessageStatus::Expired;
+                m.expired_at = Some(now);
+                expired.push(m.clone());
+            }
+        }
+        if !expired.is_empty() {
+            self.prune();
+            self.save();
+        }
+        expired
+    }
+
+    fn project_key_of(pane: &str) -> &str {
+        pane.rsplit_once(':').map(|(id, _)| id).unwrap_or(pane)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -408,7 +526,21 @@ impl MessageStore {
         text: String,
         via_remote: bool,
         now: u64,
-    ) -> SessionMessage {
+    ) -> Result<SessionMessage, &'static str> {
+        let _ = self.expire_stale(now);
+        let proj_key = Self::project_key_of(&to_pane);
+        let active_queued = self
+            .messages
+            .iter()
+            .filter(|m| {
+                m.status == MessageStatus::Queued
+                    && Self::project_key_of(&m.to_pane) == proj_key
+            })
+            .count();
+        if active_queued >= MAX_QUEUED_PER_PROJECT {
+            return Err("queue_full");
+        }
+
         let raw_id = uuid::Uuid::new_v4().simple().to_string();
         let msg = SessionMessage {
             id: format!("msg_{}", &raw_id[..12]),
@@ -422,11 +554,12 @@ impl MessageStore {
             created_at: now,
             delivered_at: None,
             acked_at: None,
+            expired_at: None,
         };
         self.messages.push(msg.clone());
         self.prune();
         self.save();
-        msg
+        Ok(msg)
     }
 
     /// Re-binds queued/unread messages by project name if a project was deleted
@@ -435,7 +568,7 @@ impl MessageStore {
         let known_ids: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
         let mut dirty = false;
         for m in &mut self.messages {
-            if m.status == MessageStatus::Acked {
+            if m.status.is_terminal() {
                 continue;
             }
             let (proj_id, role) = m
@@ -559,6 +692,25 @@ impl MessageStore {
             .count()
     }
 
+    pub fn queued_count(&self, target_pane: &str) -> usize {
+        self.messages
+            .iter()
+            .filter(|m| m.to_pane == target_pane && m.status == MessageStatus::Queued)
+            .count()
+    }
+
+    /// Active `Queued` (undelivered) message counts keyed by project id.
+    pub fn queued_by_project(&self) -> HashMap<String, usize> {
+        let mut map = HashMap::new();
+        for m in &self.messages {
+            if m.status == MessageStatus::Queued {
+                let proj = Self::project_key_of(&m.to_pane).to_string();
+                *map.entry(proj).or_insert(0) += 1;
+            }
+        }
+        map
+    }
+
     pub fn list_for_target(
         &self,
         target_pane: &str,
@@ -605,15 +757,21 @@ impl MessageStore {
 pub enum RpcRequest {
     ListSessions {
         caller_pane: Option<String>,
+        #[serde(default)]
+        caller_cwd: Option<String>,
     },
     SendMessage {
         caller_pane: Option<String>,
+        #[serde(default)]
+        caller_cwd: Option<String>,
         to: String,
         text: String,
         from: Option<String>,
     },
     ListMessages {
         caller_pane: Option<String>,
+        #[serde(default)]
+        caller_cwd: Option<String>,
         target: Option<String>,
         status: Option<String>,
         #[serde(default)]
@@ -625,6 +783,8 @@ pub enum RpcRequest {
     },
     AckMessage {
         caller_pane: Option<String>,
+        #[serde(default)]
+        caller_cwd: Option<String>,
         target: Option<String>,
         id: Option<String>,
         #[serde(default)]
@@ -833,7 +993,7 @@ pub fn mcp_tools_schema() -> Value {
     json!([
         {
             "name": "list_sessions",
-            "description": "List sessions (projects) in Terminal Conductor on this machine, including their name, active AI CLI (claude/codex/agy), status (idle/working/done/needs_permission/offline), unread message count, and which session is yours (isSelf).",
+            "description": "List sessions (projects) in Terminal Conductor on this machine, including their name, active AI CLI (claude/codex/agy), status (idle/working/done/needs_permission/offline), queued/unread message counts, and which session is yours (isSelf).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -842,7 +1002,7 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "send_message",
-            "description": "Send a queued message to another session by session/project name. If the recipient is working, Terminal Conductor holds the message and automatically injects and submits it once the recipient becomes idle/done.",
+            "description": "Send a queued message to another session by session/project name. Returns deliveryState ('delivering', 'queued_busy', or 'queued_no_session') and notice. Queued messages persist for 7 days (up to 50 queued per project) and auto-deliver when the recipient session starts or becomes idle/done.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -856,7 +1016,7 @@ pub fn mcp_tools_schema() -> Value {
                     },
                     "from": {
                         "type": "string",
-                        "description": "Optional sender name override. Leave omitted to use your own session name automatically."
+                        "description": "Sender project/session name. Recommended when running from an agent whose MCP server is shared across workspaces (when list_sessions shows isSelf: false for all entries)."
                     }
                 },
                 "required": ["to", "text"],
@@ -865,7 +1025,7 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "check_messages",
-            "description": "Fetch messages for your session (default: unread) or check delivery/read status of messages you sent (with sent_by_me: true).",
+            "description": "Fetch messages for your session (default: unread) or check delivery/read/expired status of messages you sent (with sent_by_me: true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -875,12 +1035,12 @@ pub fn mcp_tools_schema() -> Value {
                     },
                     "status": {
                         "type": "string",
-                        "enum": ["unread", "queued", "delivered", "acked", "all"],
-                        "description": "Filter by delivery/read status (defaults to 'unread', or 'all' when sent_by_me is true)."
+                        "enum": ["unread", "queued", "delivered", "acked", "expired", "all"],
+                        "description": "Filter by delivery/read status (defaults to 'unread', or 'all' when sent_by_me is true). Queued messages older than 7 days become 'expired' (not auto-injected, body still readable)."
                     },
                     "sent_by_me": {
                         "type": "boolean",
-                        "description": "Set true to list messages sent by your session and check whether they are queued, delivered, or acked."
+                        "description": "Set true to list messages sent by your session and check whether they are queued, delivered, acked, or expired."
                     }
                 },
                 "additionalProperties": false
@@ -992,6 +1152,9 @@ pub fn handle_mcp_jsonrpc(
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").unwrap_or(&Value::Null);
             let cp = caller_pane.map(str::to_string);
+            let cwd = std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string());
             let tool_result = |text: String, is_error: bool| {
                 ok_resp(json!({
                     "content": [{ "type": "text", "text": text }],
@@ -1000,7 +1163,10 @@ pub fn handle_mcp_jsonrpc(
             };
 
             let req = match name {
-                "list_sessions" => RpcRequest::ListSessions { caller_pane: cp },
+                "list_sessions" => RpcRequest::ListSessions {
+                    caller_pane: cp,
+                    caller_cwd: cwd,
+                },
                 "send_message" => {
                     let Some(to) = args.get("to").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
                         return Some(tool_result("Missing required argument: 'to'".into(), true));
@@ -1015,6 +1181,7 @@ pub fn handle_mcp_jsonrpc(
                     let from = args.get("from").and_then(|v| v.as_str()).map(str::to_string);
                     RpcRequest::SendMessage {
                         caller_pane: cp,
+                        caller_cwd: cwd,
                         to: to.to_string(),
                         text: text.to_string(),
                         from,
@@ -1037,6 +1204,7 @@ pub fn handle_mcp_jsonrpc(
                         .map(str::to_string);
                     RpcRequest::ListMessages {
                         caller_pane: cp,
+                        caller_cwd: cwd,
                         target,
                         status,
                         sent_by_me,
@@ -1057,6 +1225,7 @@ pub fn handle_mcp_jsonrpc(
                         .map(str::to_string);
                     RpcRequest::AckMessage {
                         caller_pane: cp,
+                        caller_cwd: cwd,
                         target,
                         id: msg_id,
                         all,
@@ -1205,8 +1374,8 @@ fn msg_usage() -> &'static str {
   terminal-conductor msg sessions
   terminal-conductor msg send <to> <text...> [--from <name>]
   terminal-conductor msg send <to> --stdin [--from <name>]
-  terminal-conductor msg inbox [--target <name>] [--status unread|queued|delivered|acked|all]
-  terminal-conductor msg sent [--from <name>] [--status all|queued|delivered|acked]
+  terminal-conductor msg inbox [--target <name>] [--status unread|queued|delivered|acked|expired|all]
+  terminal-conductor msg sent [--from <name>] [--status all|queued|delivered|acked|expired]
   terminal-conductor msg get <msg_id>
   terminal-conductor msg ack <msg_id> [--target <name>]
   terminal-conductor msg ack --all [--target <name>]"
@@ -1221,9 +1390,15 @@ pub fn parse_msg_cli(
     let Some(sub) = args.first().map(|s| s.as_str()) else {
         return Err(msg_usage().to_string());
     };
+    let caller_cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
     let rest = &args[1..];
     match sub {
-        "sessions" | "list-sessions" => Ok(RpcRequest::ListSessions { caller_pane }),
+        "sessions" | "list-sessions" => Ok(RpcRequest::ListSessions {
+            caller_pane,
+            caller_cwd,
+        }),
         "send" => {
             let mut from = None;
             let mut use_stdin = false;
@@ -1258,6 +1433,7 @@ pub fn parse_msg_cli(
             }
             Ok(RpcRequest::SendMessage {
                 caller_pane,
+                caller_cwd,
                 to,
                 text,
                 from,
@@ -1286,6 +1462,7 @@ pub fn parse_msg_cli(
             }
             Ok(RpcRequest::ListMessages {
                 caller_pane,
+                caller_cwd,
                 target,
                 status,
                 sent_by_me,
@@ -1311,6 +1488,7 @@ pub fn parse_msg_cli(
             }
             Ok(RpcRequest::ListMessages {
                 caller_pane,
+                caller_cwd,
                 target: from,
                 status,
                 sent_by_me: true,
@@ -1346,6 +1524,7 @@ pub fn parse_msg_cli(
             }
             Ok(RpcRequest::AckMessage {
                 caller_pane,
+                caller_cwd,
                 target,
                 id,
                 all,
@@ -1868,14 +2047,17 @@ mod tests {
             ProjectEntry {
                 id: "uuid-claire".into(),
                 name: "claire203-art".into(),
+                path: r"G:\workspace\claire203-art".into(),
             },
             ProjectEntry {
                 id: "uuid-astra".into(),
                 name: "kuraneon-astra".into(),
+                path: r"G:\workspace\kuraneon-astra".into(),
             },
             ProjectEntry {
                 id: "uuid-koto".into(),
                 name: "kotodama".into(),
+                path: r"G:\workspace\kotodama".into(),
             },
         ]
     }
@@ -1911,10 +2093,12 @@ mod tests {
             ProjectEntry {
                 id: "old-id".into(),
                 name: "demo".into(),
+                path: String::new(),
             },
             ProjectEntry {
                 id: "new-id".into(),
                 name: "demo".into(),
+                path: String::new(),
             },
         ];
         // Neither alive -> ambiguous.
@@ -1933,18 +2117,21 @@ mod tests {
     #[test]
     fn rebinds_queued_messages_when_project_is_recreated() {
         let mut store = MessageStore::in_memory();
-        let m = store.enqueue(
-            "claire203-art".into(),
-            "old-uuid:claude".into(),
-            "kuraneon-astra".into(),
-            Some("uuid-astra:claude".into()),
-            "hello".into(),
-            false,
-            1000,
-        );
+        let m = store
+            .enqueue(
+                "claire203-art".into(),
+                "old-uuid:claude".into(),
+                "kuraneon-astra".into(),
+                Some("uuid-astra:claude".into()),
+                "hello".into(),
+                false,
+                1000,
+            )
+            .unwrap();
         let recreated = vec![ProjectEntry {
             id: "brand-new-uuid".into(),
             name: "claire203-art".into(),
+            path: String::new(),
         }];
         store.rebind_recreated_projects(&recreated);
         assert_eq!(store.get(&m.id).unwrap().to_pane, "brand-new-uuid:claude");
@@ -1958,24 +2145,28 @@ mod tests {
 
         let (m1, m2) = {
             let mut s = MessageStore::open(file.clone());
-            let m1 = s.enqueue(
-                "claire203-art".into(),
-                "uuid-claire:claude".into(),
-                "mio".into(),
-                None,
-                "# Heading\n/path/to/file is safe!".into(),
-                true,
-                100,
-            );
-            let m2 = s.enqueue(
-                "claire203-art".into(),
-                "uuid-claire:claude".into(),
-                "kuraneon-astra".into(),
-                Some("uuid-astra:claude".into()),
-                "second message".into(),
-                false,
-                200,
-            );
+            let m1 = s
+                .enqueue(
+                    "claire203-art".into(),
+                    "uuid-claire:claude".into(),
+                    "mio".into(),
+                    None,
+                    "# Heading\n/path/to/file is safe!".into(),
+                    true,
+                    100,
+                )
+                .unwrap();
+            let m2 = s
+                .enqueue(
+                    "claire203-art".into(),
+                    "uuid-claire:claude".into(),
+                    "kuraneon-astra".into(),
+                    Some("uuid-astra:claude".into()),
+                    "second message".into(),
+                    false,
+                    200,
+                )
+                .unwrap();
             // Only the FIFO head is offered for delivery.
             let heads = s.queued_heads();
             assert_eq!(heads.len(), 1);
@@ -2018,15 +2209,17 @@ mod tests {
     #[test]
     fn envelope_never_starts_with_cli_command_prefix() {
         let mut s = MessageStore::in_memory();
-        let m = s.enqueue(
-            "kotodama".into(),
-            "u:claude".into(),
-            "kuraneon-astra".into(),
-            None,
-            "/slash-looking line\nsecond line".into(),
-            false,
-            1,
-        );
+        let m = s
+            .enqueue(
+                "kotodama".into(),
+                "u:claude".into(),
+                "kuraneon-astra".into(),
+                None,
+                "/slash-looking line\nsecond line".into(),
+                false,
+                1,
+            )
+            .unwrap();
         let env = format_envelope(&m);
         assert!(env.starts_with("[Conductor Message | from: kuraneon-astra | id: msg_"));
         assert!(env.ends_with("\n/slash-looking line\nsecond line"));
@@ -2186,5 +2379,105 @@ mod tests {
         assert!(codex_toml_v2.contains("D:/Tools/terminal-conductor/terminal-conductor.exe"));
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn expires_queued_messages_past_7_day_ttl_and_enforces_50_per_project_cap() {
+        let mut s = MessageStore::in_memory();
+        let old = s
+            .enqueue(
+                "koromo".into(),
+                "uuid-koromo:claude".into(),
+                "runar2".into(),
+                None,
+                "stale inquiry".into(),
+                false,
+                1_000,
+            )
+            .unwrap();
+        let fresh_time = 1_000 + QUEUED_TTL_MS + 1;
+        let expired = s.expire_stale(fresh_time);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, old.id);
+
+        // Expired message is NOT offered for auto-delivery, but its body remains readable!
+        assert!(s.queued_heads().is_empty());
+        assert_eq!(s.unread_count("uuid-koromo:claude"), 0);
+        let stored = s.get(&old.id).unwrap();
+        assert_eq!(stored.status, MessageStatus::Expired);
+        assert_eq!(stored.text, "stale inquiry");
+        assert_eq!(stored.expired_at, Some(fresh_time));
+        let (_, exp_list) = s.list_for_target("uuid-koromo:claude", MessageFilter::Expired);
+        assert_eq!(exp_list.len(), 1);
+
+        // Per-project active queued cap (50 messages).
+        for i in 0..MAX_QUEUED_PER_PROJECT {
+            s.enqueue(
+                "koromo".into(),
+                "uuid-koromo:claude".into(),
+                "runar2".into(),
+                None,
+                format!("msg {i}"),
+                false,
+                fresh_time + i as u64,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            s.enqueue(
+                "koromo".into(),
+                "uuid-koromo:claude".into(),
+                "runar2".into(),
+                None,
+                "overflow".into(),
+                false,
+                fresh_time + 100,
+            ),
+            Err("queue_full")
+        );
+        // Another project still accepts messages freely.
+        assert!(
+            s.enqueue(
+                "joka".into(),
+                "uuid-joka:claude".into(),
+                "runar2".into(),
+                None,
+                "ok for joka".into(),
+                false,
+                fresh_time + 101,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn classifies_delivery_states_and_resolves_sender_from_cwd() {
+        let (st, notice) =
+            classify_delivery_state("koromo", "msg_1", None, "offline", true, 0);
+        assert_eq!(st, "queued_no_session");
+        assert!(notice.contains("セッション未起動"));
+
+        let (st, _) =
+            classify_delivery_state("koromo", "msg_2", Some("codex"), "working", true, 0);
+        assert_eq!(st, "queued_busy");
+
+        let (st, _) =
+            classify_delivery_state("koromo", "msg_3", Some("claude"), "idle", false, 0);
+        assert_eq!(st, "queued_busy");
+
+        let (st, _) =
+            classify_delivery_state("koromo", "msg_4", Some("agy"), "idle", true, 0);
+        assert_eq!(st, "delivering");
+
+        let projects = sample_projects();
+        let (sender, pane) = resolve_sender_with_cwd(
+            &projects,
+            None,
+            Some(r"g:\workspace\kuraneon-astra\src"),
+            None,
+            "local",
+        );
+        assert_eq!(sender, "kuraneon-astra");
+        assert_eq!(pane.as_deref(), Some("uuid-astra:claude"));
     }
 }
